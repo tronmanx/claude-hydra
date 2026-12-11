@@ -8,7 +8,7 @@ import type { EngineInterface } from 'claude-code'
 import { PROJECT_DENY, SEARCH_DENY, guardPolicy, headSettings, windowsPathRefusal, writeRules } from './engines/commandcode'
 import { outsideFiles, relativeTo } from './lib/format'
 import { HYDRA_POLICY } from './lib/policy'
-import { pauseOneSecond, resetPlatform } from './lib/platform'
+import { pauseOneSecond, removeFile, resetPlatform, writeAtomically } from './lib/platform'
 import { WINDOWS_ENGINES, preflight, windowsRefusal } from './lib/runtime'
 import { DANGEROUS_SHELL, SECRET_PATHS, strictGuardCommand } from './lib/safety'
 
@@ -159,4 +159,17 @@ test('a report on Windows flags a write outside the project and shows edits insi
   expect(relativeTo('C:\\Users\\me\\app', 'C:\\Users\\me\\app\\src\\a.kt')).toBe('src/a.kt')
   expect(relativeTo('C:/Users/me/app/', 'c:/users/me/app/B.kt')).toBe('B.kt')
   expect(relativeTo('/repo', '/repo/a/b.swift')).toBe('a/b.swift')
+})
+
+test('every Python script Hydra starts on Windows fits on one line, which cmd.exe needs to pass it to the py launcher (#33)', async () => {
+  resetPlatform()
+  const { $, runs, files } = windows()
+  await writeAtomically($, RULES, '{}')
+  expect(files[RULES]).toBe('{}')
+  await removeFile($, `${RULES}.tmp`)
+  await removeFile($, `${CWD}/.commandcode`, true)
+  const scripts = runs.filter(argv => argv.includes('-c')).map(argv => argv[argv.indexOf('-c') + 1]!)
+  expect(scripts.length).toBe(3)
+  for (const argv of runs) for (const arg of argv) expect(/[\r\n\x1a]/.test(arg)).toBe(false)
+  resetPlatform()
 })
