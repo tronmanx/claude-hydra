@@ -136,7 +136,11 @@ export async function realPaths($: EngineInterface, paths: readonly string[]): P
   return paths.map((path, index) => (real[index] ? toSlashes(real[index]!) : path))
 }
 
-const REMOVE = 'import os,sys\n(os.rmdir if sys.argv[2] == "dir" else os.remove)(sys.argv[1])'
+/**
+ * Hydra's inline Python scripts stay on one line: on Windows the `py` launcher (often an App Execution Alias) can be
+ * started through `cmd.exe`, which cannot carry a line end inside an argument, so a multi-line `-c` script fails to start.
+ */
+const REMOVE = 'import os, sys; (os.rmdir if sys.argv[2] == "dir" else os.remove)(sys.argv[1])'
 
 /** Removes a file (or an empty folder): `/bin/rm -f` and `/bin/rmdir` on macOS and Linux, Python on Windows, which has neither. */
 export async function removeFile($: EngineInterface, path: string, isDir = false) {
@@ -160,7 +164,7 @@ export async function newestMtime($: Pick<EngineInterface, 'fs'>, path: string, 
   return newest
 }
 
-const REPLACE = 'import os,sys\nos.replace(sys.argv[1], sys.argv[2])'
+const REPLACE = 'import os, sys; os.replace(sys.argv[1], sys.argv[2])'
 
 /** Renames `from` over `to` in one step: `/bin/mv -f` on macOS and Linux, Python's `os.replace` on Windows. */
 async function replaceFile($: EngineInterface, from: string, to: string) {
