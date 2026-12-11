@@ -408,7 +408,7 @@ async function realPaths($, paths) {
   const real = ran?.exitCode === 0 ? JSON.parse(ran.stdout) : [];
   return paths.map((path, index) => real[index] ? toSlashes(real[index]) : path);
 }
-var REMOVE = 'import os,sys\n(os.rmdir if sys.argv[2] == "dir" else os.remove)(sys.argv[1])';
+var REMOVE = 'import os, sys; (os.rmdir if sys.argv[2] == "dir" else os.remove)(sys.argv[1])';
 async function removeFile($, path, isDir = false) {
   if (await platformOf($) !== "windows") return $.process.run(isDir ? ["/bin/rmdir", path] : ["/bin/rm", "-f", path]);
   const python2 = await pythonOf($);
@@ -427,7 +427,7 @@ async function newestMtime($, path, depth) {
   }
   return newest;
 }
-var REPLACE = "import os,sys\nos.replace(sys.argv[1], sys.argv[2])";
+var REPLACE = "import os, sys; os.replace(sys.argv[1], sys.argv[2])";
 async function replaceFile($, from, to) {
   let argv;
   if (await platformOf($) !== "windows") argv = ["/bin/mv", "-f", from, to];
