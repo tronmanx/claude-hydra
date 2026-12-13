@@ -3,10 +3,12 @@
  * @since 18/10/26
  */
 import { expect, test } from 'claude-code/testing'
+import type { EngineInterface } from 'claude-code'
 
-import { CHECK_FIX_ROUNDS, CHECK_MAX_MINUTES, checkHead, checkMinutesOf, checkTail, checkedEdits, outcomeOf, raisedEffort, withSummary } from './lib/check'
+import { CHECK_FIX_ROUNDS, CHECK_MAX_MINUTES, checkHead, checkMinutesOf, checkTail, checkedEdits, outcomeOf, raisedEffort, runCheck, withSummary } from './lib/check'
 import type { CheckOutcome } from './lib/check'
 import { formatReport, reportContext, reportNotice } from './lib/format'
+import { resetPlatform } from './lib/platform'
 
 type Result = { text: string; isDone: boolean; files?: string[]; ending?: string }
 
@@ -145,10 +147,31 @@ test('raises effort one level per fix round, stopping at max', async () => {
 test(`caps one check run at ${CHECK_MAX_MINUTES} minutes`, async () => {
   expect(checkMinutesOf(undefined)).toBe(10)
   expect(checkMinutesOf(3)).toBe(3)
-  expect(checkMinutesOf(25)).toBe(25)
-  expect(CHECK_MAX_MINUTES).toBe(30)
+  expect(checkMinutesOf(25)).toBe(CHECK_MAX_MINUTES)
+  expect(CHECK_MAX_MINUTES).toBe(10)
   expect(checkMinutesOf(60)).toBe(CHECK_MAX_MINUTES)
   expect(checkMinutesOf(-1)).toBe(10)
+})
+
+test('never asks the host for a check run longer than it allows (#35)', async () => {
+  const asked: number[] = []
+  const $ = {
+    env: { get: async () => '' },
+    clock: { now: async () => 0 },
+    process: {
+      run: async (argv: string[], init: { timeoutMs: number }) => {
+        if (argv[0] === 'uname') return { exitCode: 0, stdout: 'Linux\n', stderr: '' }
+        if (argv[0] === 'git') return { exitCode: 1, stdout: '', stderr: '' }
+        if (argv[0] === '/bin/sh') asked.push(init.timeoutMs)
+        return { exitCode: 0, stdout: argv.includes('-c') && argv[0] !== '/bin/sh' ? '["/p"]' : '', stderr: '' }
+      },
+    },
+    fs: { exists: async () => false },
+  } as unknown as EngineInterface
+  resetPlatform()
+  for (const minutes of [checkMinutesOf(15), 15, 1e-9]) await runCheck($, 'true', '/p', minutes)
+  expect(asked).toEqual([600_000, 600_000, 1])
+  resetPlatform()
 })
 
 test('puts the check lines into a report without a head-report marker too', async () => {

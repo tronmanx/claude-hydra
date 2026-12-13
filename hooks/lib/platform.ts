@@ -54,9 +54,34 @@ export const dirOf = (path: string) => toSlashes(path).replace(/\/[^/]*$/, '')
 const resolved = new Map<string, readonly string[]>()
 
 /**
+ * Runs `bin` from its npm `.cmd` shim under npm's global prefix, as `node <its script>`, when `where.exe` found only an
+ * `.exe`. A Node version manager (nvm-windows and its forks) can put one `.exe` proxy on `PATH` for every global bin;
+ * the proxy starts the `.cmd` shim, and `cmd.exe` refuses a Head's multi-line prompt (`InvalidBatchScriptArg`). The
+ * prefix comes from `npm prefix -g`, else the folder of the running `node.exe` (npm's default prefix on Windows); both
+ * are asked through `.exe`s, which take any argument. Undefined when no readable shim is found: run the `.exe` as before.
+ */
+async function shimUnderPrefix($: EngineInterface, bin: string): Promise<readonly string[] | undefined> {
+  const asks = [['npm', 'prefix', '-g'], ['node', '-p', 'process.execPath']]
+  const tried = new Set<string>()
+  for (const [index, ask] of asks.entries()) {
+    const ran = await $.process.run(ask, { timeoutMs: 15_000 }).catch(() => undefined)
+    const answer = ran?.exitCode === 0 ? toSlashes(ran.stdout.trim().split(/\r?\n/).pop()?.trim() ?? '') : ''
+    const prefix = (index === 0 ? answer : dirOf(answer)).replace(/\/+$/, '')
+    if (!prefix || tried.has(prefix.toLowerCase())) continue
+    tried.add(prefix.toLowerCase())
+    const target = shimTarget(await $.fs.read(`${prefix}/${bin}.cmd`).catch(() => ''))
+    if (!target) continue
+    const node = `${prefix}/node.exe`
+    return [(await $.fs.exists(node).catch(() => false)) ? node : 'node', `${prefix}/${target}`]
+  }
+  return undefined
+}
+
+/**
  * The argument vector that starts a CLI found on `PATH`. On macOS and Linux that is the bare name (the host resolves
  * it). On Windows an `.exe` runs as is and an npm `.cmd` shim runs as `node <its script>`; a shim Hydra cannot read
- * falls back to `cmd.exe /d /s /c`, which works for short command lines.
+ * falls back to `cmd.exe /d /s /c`, which works for short command lines. An `.exe` found with no `.cmd` beside it on
+ * `PATH` may be a version manager's proxy for a shim, so the shim under npm's global prefix is tried first.
  */
 export async function commandOf($: EngineInterface, bin: string): Promise<readonly string[]> {
   if ((await platformOf($)) !== 'windows') {
@@ -95,7 +120,8 @@ export async function commandOf($: EngineInterface, bin: string): Promise<readon
   const exe = paths.find(path => /\.exe$/i.test(path))
   const cmd = paths.find(path => /\.cmd$/i.test(path))
   let argv: readonly string[] = [bin]
-  if (exe) argv = [exe]
+  if (exe && !cmd) argv = (await shimUnderPrefix($, bin)) ?? [exe]
+  else if (exe) argv = [exe]
   else if (cmd) {
     const target = shimTarget(await $.fs.read(cmd).catch(() => ''))
     argv = target ? ['node', `${dirOf(cmd)}/${target}`] : ['cmd.exe', '/d', '/s', '/c', cmd]
