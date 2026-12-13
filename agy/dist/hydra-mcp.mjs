@@ -341,6 +341,22 @@ var shimTarget = (shim) => {
 };
 var dirOf = (path) => toSlashes(path).replace(/\/[^/]*$/, "");
 var resolved = /* @__PURE__ */ new Map();
+async function shimUnderPrefix($, bin) {
+  const asks = [["npm", "prefix", "-g"], ["node", "-p", "process.execPath"]];
+  const tried = /* @__PURE__ */ new Set();
+  for (const [index, ask] of asks.entries()) {
+    const ran = await $.process.run(ask, { timeoutMs: 15e3 }).catch(() => void 0);
+    const answer = ran?.exitCode === 0 ? toSlashes(ran.stdout.trim().split(/\r?\n/).pop()?.trim() ?? "") : "";
+    const prefix = (index === 0 ? answer : dirOf(answer)).replace(/\/+$/, "");
+    if (!prefix || tried.has(prefix.toLowerCase())) continue;
+    tried.add(prefix.toLowerCase());
+    const target = shimTarget(await $.fs.read(`${prefix}/${bin}.cmd`).catch(() => ""));
+    if (!target) continue;
+    const node = `${prefix}/node.exe`;
+    return [await $.fs.exists(node).catch(() => false) ? node : "node", `${prefix}/${target}`];
+  }
+  return void 0;
+}
 async function commandOf($, bin) {
   if (await platformOf($) !== "windows") {
     if (bin !== "codex") return [bin];
@@ -378,7 +394,8 @@ async function commandOf($, bin) {
   const exe = paths.find((path) => /\.exe$/i.test(path));
   const cmd = paths.find((path) => /\.cmd$/i.test(path));
   let argv = [bin];
-  if (exe) argv = [exe];
+  if (exe && !cmd) argv = await shimUnderPrefix($, bin) ?? [exe];
+  else if (exe) argv = [exe];
   else if (cmd) {
     const target = shimTarget(await $.fs.read(cmd).catch(() => ""));
     argv = target ? ["node", `${dirOf(cmd)}/${target}`] : ["cmd.exe", "/d", "/s", "/c", cmd];
@@ -966,7 +983,7 @@ var formatReport = (head) => {
 
 // hooks/lib/check.ts
 var CHECK_FIX_ROUNDS = 2;
-var CHECK_MAX_MINUTES = 30;
+var CHECK_MAX_MINUTES = 10;
 var CHECK_DEFAULT_MINUTES = 10;
 var TAIL_LINES = 60;
 var TAIL_CHARS = 4e3;
@@ -1029,7 +1046,7 @@ async function runCheck($, check, cwd, minutes, options) {
     if (previous) await options?.onStart?.();
     const argv = await platformOf($) === "windows" ? ["cmd", "/d", "/s", "/c", check] : ["/bin/sh", "-c", check];
     const startedAt = await $.clock.now();
-    const ran = await $.process.run(argv, { cwd, timeoutMs: Math.round(minutes * 6e4) }).catch((error) => error);
+    const ran = await $.process.run(argv, { cwd, timeoutMs: Math.min(Math.max(Math.round(minutes * 6e4), 1), CHECK_MAX_MINUTES * 6e4) }).catch((error) => error);
     const seconds = Math.round((await $.clock.now() - startedAt) / 1e3);
     if (ran instanceof Error || !ran) return { kind: "unknown", reason: `it did not finish within ${minutes} min or could not start (${String(ran).slice(0, 120)})`, tail: "" };
     return outcomeOf(ran, seconds);
@@ -5745,7 +5762,7 @@ var HEAD_TOOL_DEF = {
       effort: { type: "string", enum: [...HEAD_EFFORTS], description: "Reasoning effort for this Head (default low). Use low when you will check the result, one level up on each retry after a failed check, max first only for subtle work you cannot check. Ignored while the person has fixed a level with /hydra effort=<level>." },
       maxMinutes: { type: "number", description: "Wall-clock limit before the Head is stopped (default 40); it then gets two minutes to write a handoff" },
       check: { type: "string", description: "Acceptance check: a shell command Hydra runs in cwd once the Head ends (e.g. ./gradlew testDebugUnitTest --tests LoginViewModelTest). It runs as the person, outside the Head's lockdown, so it can build and test what the Head cannot; the Head is told Hydra runs it. On a failure the Head is sent back in the same session with the output, one effort level up, at most twice. A Head that ran out of turns or time after editing is checked too. Scope it to what this Head changes: Heads running in the same cwd share the files. The person is asked once before the first check runs." },
-      checkMinutes: { type: "number", description: "Time limit for one run of the check, in minutes (default 10, maximum 30)" },
+      checkMinutes: { type: "number", description: "Time limit for one run of the check, in minutes (default and maximum 10)" },
       background: { type: "boolean", description: "Return at once; the report arrives later as a message. Use for parallel fan-out." },
       schema: { type: "object", description: "A JSON Schema (root type object, with properties) the Head's result must match: for findings, lists and verdicts you will merge or count. Hydra asks the Head for one fenced json block, checks it, and sends a reply without usable JSON back to the Head up to twice; the report's `json:` line says how it ended. Supported: type, properties, required, items, enum, minItems, maxItems." }
     },

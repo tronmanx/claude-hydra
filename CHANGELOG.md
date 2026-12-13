@@ -2,6 +2,8 @@
 
 ## Unreleased
 - Fixed: on native Windows, every Command Code Head failed to start because Hydra could not write `.commandcode/settings.local.json` (#33). The inline Python scripts that replace and remove files had a line break in them, and the `py` launcher can be started through `cmd.exe`, which cannot pass a line end in an argument. Both scripts are now one line, like the path script that already worked.
+- Fixed: on native Windows, Command Code Heads failed to start with `InvalidBatchScriptArg` when Node came from an nvm-windows style version manager (#35). Such a manager puts only an `.exe` proxy on `PATH`, which starts the npm `.cmd` shim, and `cmd.exe` refuses a multi-line prompt. When `where.exe` finds an `.exe` and no `.cmd`, Hydra now looks for the shim under npm's global prefix (`npm prefix -g`, else the running Node's folder) and runs its script with Node, as it already did for a `.cmd` on `PATH`.
+- Fixed: a check with `checkMinutes` over 10 never ran: the host refuses a command longer than 10 minutes, so the 30 allowed since 2.7.0 was never reachable (#35). `checkMinutes` is capped at 10 again, and the tool description and README say so.
 
 ## 2.8.0 — 2026-12-01
 **Antigravity is a normal engine again.** Google's Antigravity terms now permit "running the unmodified Antigravity harness through its supported interfaces", naming "calling it as a tool or subagent from another harness" and "using the Antigravity CLI in headless mode" (https://antigravity.google/terms/). That is how Hydra runs agy (`agy -p … --output-format stream-json`, unmodified), so the 2.6.0 opt-in is reverted.

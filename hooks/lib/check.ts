@@ -11,7 +11,8 @@ import { platformOf, realPaths } from './platform'
 /** How many times a Head is sent back after a failed check before Hydra hands the failure to the Lead. */
 export const CHECK_FIX_ROUNDS = 2
 
-export const CHECK_MAX_MINUTES = 30
+/** The host refuses a `$.process.run` over 10 minutes (`timeoutMs` 1 to 600000), so one check run cannot go past it. */
+export const CHECK_MAX_MINUTES = 10
 export const CHECK_DEFAULT_MINUTES = 10
 
 const TAIL_LINES = 60
@@ -80,7 +81,7 @@ export async function runCheck($: EngineInterface, check: string, cwd: string, m
     if (previous) await options?.onStart?.()
     const argv = (await platformOf($)) === 'windows' ? ['cmd', '/d', '/s', '/c', check] : ['/bin/sh', '-c', check]
     const startedAt = await $.clock.now()
-    const ran = await $.process.run(argv, { cwd, timeoutMs: Math.round(minutes * 60_000) }).catch((error: unknown) => error as Error)
+    const ran = await $.process.run(argv, { cwd, timeoutMs: Math.min(Math.max(Math.round(minutes * 60_000), 1), CHECK_MAX_MINUTES * 60_000) }).catch((error: unknown) => error as Error)
     const seconds = Math.round(((await $.clock.now()) - startedAt) / 1000)
     if (ran instanceof Error || !ran) return { kind: 'unknown', reason: `it did not finish within ${minutes} min or could not start (${String(ran).slice(0, 120)})`, tail: '' }
     return outcomeOf(ran, seconds)
