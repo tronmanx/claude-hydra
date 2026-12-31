@@ -91,7 +91,9 @@ test('hunt vetting permits system paths and rejects deeper outside paths', async
   let started = false
   await runHunt({ plan, cache: {}, runHead: async () => { started = true; return { engine: 'codex', isDone: true, files: [], summary: 'done', isResumable: true } }, refuterEngine: () => undefined, save: async () => {}, isAborted: () => false })
   expect(started).toBe(true)
-  expect(await vetHunt(fake, hydra, { ...plan, shared: 'Read /private/tmp/x/spec.md' }, 'codex')).toMatchObject({ deny: "note: /private/tmp/x/spec.md is outside every Head's folders; pass it in addDirs to let them read it" })
+  expect(await vetHunt(fake, hydra, { ...plan, shared: 'Read /private/tmp/x/spec.md' }, 'codex')).toMatchObject({ deny: expect.stringContaining("/private/tmp/x/spec.md is outside every Head's folders\nPass what the Heads must read in addDirs.") })
+  // Sent again unchanged, the paths are only mentioned; another path is a new question.
+  expect(await vetHunt(fake, hydra, { ...plan, shared: 'Read /private/tmp/x/spec.md' }, 'codex')).toEqual({ notes: ["note: /private/tmp/x/spec.md is outside every Head's folders (started anyway: sent twice)"] })
 })
 
 test('a hunt creates its folder and saves uncut blocks with a fallback for missing reports', async () => {
@@ -336,4 +338,17 @@ test('a head that never ran shows why in its summary', async () => {
   const refused = 'head a · m · NOT finished · exit not started\nrules: / is the root of the disk.\nedited: nothing\n--- head report ---\n(no final report)'
   expect(headSummary(refused)).toBe('did not run: / is the root of the disk.')
   expect(headSummary('head a · m\nrules: fine\n--- head report ---\nDone.')).toBe('Done.')
+})
+
+test('a stopped Head has a moment to hand in its report, and one that never returns still settles', async () => {
+  const late = new AbortController()
+  let handIn = () => {}
+  const report = untilStopped(() => new Promise<string>(resolve => { handIn = () => resolve('report') }), late.signal, () => new Promise(() => {}))
+  late.abort()
+  handIn()
+  expect(await report).toBe('report')
+  const hung = new AbortController()
+  const never = untilStopped(() => new Promise<string>(() => {}), hung.signal, () => Promise.resolve())
+  hung.abort()
+  expect(await never.catch((error: Error) => error.message)).toBe('stopped')
 })

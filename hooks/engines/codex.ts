@@ -9,12 +9,13 @@ import { applyEvent, formatReport, relativeTo, tokensText } from '../lib/format'
 import type { SessionReport, StreamEvent } from '../lib/format'
 import { createCallCounter, endActivity, exitOf, runRounds } from '../lib/rounds'
 import type { RoundSpec } from '../lib/rounds'
-import { changedFiles, compareChangedFiles, notStarted, pump, realPaths, refreshHeads, refreshStatus, setRun, snapshotChangedFiles, stopReason, summaryOf } from '../lib/runtime'
+import { changedFiles, compareChangedFiles, continuePrompt, notStarted, pump, realPaths, refreshHeads, refreshStatus, setRun, snapshotChangedFiles, stopReason, summaryOf } from '../lib/runtime'
 import type { Round, RoundArgs } from '../lib/runtime'
-import { SECRET_PATHS, homeReadDirs, homeRelative, isSecretPath, isWithin, trimSlash, union } from '../lib/safety'
+import { isConnectionLost } from '../lib/accounts'
+import { SECRET_PATHS, homeReadDirs, homeRelative, isHydraReadPath, isSecretPath, isWithin, trimSlash, union } from '../lib/safety'
 import type { HeadNeeds } from '../lib/safety'
 import type { Guarded } from '../lib/protect'
-import { homeOf, toSlashes } from '../lib/platform'
+import { homeOf, platformOf, toSlashes } from '../lib/platform'
 import { readMode } from '../lib/state'
 
 /** Codex item types as the tool names Command Code's stream uses, so one live view reads every engine. */
@@ -34,7 +35,7 @@ export type CodexRow = {
   type?: string
   thread_id?: string
   item?: CodexItem
-  usage?: { input_tokens?: number; output_tokens?: number }
+  usage?: { input_tokens?: number; cached_input_tokens?: number; output_tokens?: number }
   error?: { message?: string }
   message?: string
 }
@@ -46,6 +47,8 @@ export type CodexState = {
   denied: SessionReport['denied']
   turns: number
   inputTokens: number
+  /** The part of the input read from cache. */
+  cachedTokens: number
   outputTokens: number
   finalText: string
   threadId?: string
@@ -55,7 +58,10 @@ export type CodexState = {
   isCompleted: boolean
 }
 
-export const newCodexState = (): CodexState => ({ calls: new Map(), files: new Set(), denied: [], turns: 0, inputTokens: 0, outputTokens: 0, finalText: '', isCompleted: false })
+export const newCodexState = (): CodexState => ({ calls: new Map(), files: new Set(), denied: [], turns: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, finalText: '', isCompleted: false })
+
+/** How long a Head waits after the server dropped its stream before it continues the session, once a round. */
+const RECONNECT_MS = 15_000
 
 export const codexTouched = (cwd: string, touched: string[], state: CodexState) => union(touched, [...state.files].map(file => relativeTo(cwd, file)))
 
@@ -72,6 +78,7 @@ export const foldCodexRow = (row: CodexRow, state: CodexState): StreamEvent[] =>
   else if (row.type === 'turn.completed') {
     state.isCompleted = true
     state.inputTokens += row.usage?.input_tokens ?? 0
+    state.cachedTokens += row.usage?.cached_input_tokens ?? 0
     state.outputTokens += row.usage?.output_tokens ?? 0
   } else if (row.type === 'turn.failed') {
     state.failure = row.error?.message ?? row.message ?? 'Codex reported an error'
@@ -126,16 +133,17 @@ const tomlString = (value: string) => JSON.stringify(value)
  * not matter.
  *
  * A project that is the home folder itself, or holds it, cannot have its home denied; `homeHeadRefusal` stops those first.
- * `extraRead` holds folders the Head needs only to read, such as a linked worktree's git folders.
+ * `extraRead` holds folders the Head needs only to read, such as a linked worktree's git folders. `envFiles` names every
+ * `.env` file there is (`codexEnvFiles`): a rule per file, where a glob would also stop the Head deleting or renaming folders.
  */
-export const codexFilesystem = (cwd: string, head: HeadNeeds, home = '', homeRead: readonly string[] = [], tempDir = '', extraRead: readonly string[] = []) => {
+export const codexFilesystem = (cwd: string, head: HeadNeeds, home = '', homeRead: readonly string[] = [], tempDir = '', extraRead: readonly string[] = [], envFiles?: readonly string[]) => {
   const homeDir = home ? trimSlash(home) : ''
   const isSecret = (dir: string) => {
     const rel = homeDir ? homeRelative(dir, homeDir) : undefined
     return rel !== undefined && isSecretPath(rel)
   }
   const writable = [cwd, ...(head.writeDirs ?? [])].map(trimSlash).filter(dir => dir === trimSlash(cwd) || !isSecret(dir))
-  const readable = head.addDirs.map(trimSlash).filter(dir => !isSecret(dir) && !writable.some(root => isWithin(dir, root)))
+  const readable = head.addDirs.map(trimSlash).filter(dir => (!isSecret(dir) || isHydraReadPath(homeRelative(dir, homeDir) ?? '')) && !writable.some(root => isWithin(dir, root)))
   const readOnly = extraRead.map(trimSlash).filter(dir => dir !== '' && !isSecret(dir) && !writable.some(root => isWithin(dir, root)))
   const roots = union(union(writable, readable), readOnly)
   const isHomeClosed = homeDir !== '' && !writable.some(dir => isWithin(homeDir, dir))
@@ -146,7 +154,9 @@ export const codexFilesystem = (cwd: string, head: HeadNeeds, home = '', homeRea
     ...readOnly.map((dir): [string, string] => [dir, 'read']),
     ...writable.map((dir): [string, string] => [dir, 'write']),
     ...(tempDir ? [[trimSlash(tempDir), 'write'] as [string, string]] : []),
-    ...roots.flatMap((dir): [string, string][] => [[`${dir}/**/.env`, 'none'], [`${dir}/**/.env.*`, 'none']]),
+    ...(envFiles
+      ? [...roots.flatMap(dir => [`${dir}/.env`, `${dir}/.env.local`]), ...envFiles.filter(file => roots.some(root => isWithin(file, root)))].map((file): [string, string] => [file, 'none'])
+      : roots.flatMap((dir): [string, string][] => [[`${dir}/**/.env`, 'none'], [`${dir}/**/.env.*`, 'none']])),
     // Codex takes only `none` on a glob, so each `.hydraignore` is made read-only by its exact path.
     ...(head.guarded?.ignoreFiles ?? []).filter(file => writable.some(root => isWithin(file, root))).map((file): [string, string] => [file, 'read']),
     ...(head.guarded?.paths ?? []).filter(path => roots.some(root => isWithin(path, root))).map((path): [string, string] => [path, 'none']),
@@ -159,7 +169,22 @@ export const codexFilesystem = (cwd: string, head: HeadNeeds, home = '', homeRea
     const held = profile.get(path)
     if (held === undefined || rank[access]! > rank[held]!) profile.set(path, access)
   }
-  return `{${[...profile].map(([path, access]) => `${tomlString(path)}=${tomlString(access)}`).join(',')},glob_scan_max_depth=6}`
+  return `{${[...profile].map(([path, access]) => `${tomlString(path)}=${tomlString(access)}`).join(',')}${envFiles ? '' : ',glob_scan_max_depth=6'}}`
+}
+
+const ENV_TEMPLATES = ['example', 'sample', 'template', 'dist'].flatMap(name => ['!', '-iname', `.env.${name}`])
+const MAX_ENV_FILES = 200
+
+/**
+ * Every `.env` file under `roots`, templates and dependency folders left out. On macOS a glob rule makes Codex's sandbox refuse to delete or rename
+ * any folder in the project, which stops cargo and most builds. Undefined elsewhere, and when the search did not finish: the globs stand then.
+ */
+export async function codexEnvFiles($: EngineInterface, roots: readonly string[]): Promise<string[] | undefined> {
+  if ((await platformOf($)) !== 'darwin') return undefined
+  const ran = await $.process.run(['/usr/bin/find', ...roots, '(', '-name', '.git', '-o', '-name', 'node_modules', ')', '-prune', '-o', '(', '-iname', '.env', '-o', '-iname', '.env.*', ')', ...ENV_TEMPLATES, '!', '-type', 'd', '-print'], { timeoutMs: 30_000 }).catch(() => undefined)
+  if (ran?.exitCode !== 0) return undefined
+  const files = ran.stdout.split('\n').filter(Boolean)
+  return files.length > MAX_ENV_FILES ? undefined : files
 }
 
 /**
@@ -173,7 +198,7 @@ export const codexArgs = (a: RoundArgs & { filesystem: string; baseUrl?: string 
     '-c', 'default_permissions="hydra"', '-c', `permissions.hydra.filesystem=${a.filesystem}`, '-c', 'approval_policy="never"']
   if (a.effort) args.push('-c', `model_reasoning_effort=${tomlString(codexEffort(a.effort))}`)
   if (a.baseUrl) args.push('-c', `openai_base_url=${tomlString(a.baseUrl)}`)
-  args.push('--', ...(a.resume ? [a.resume] : []), `${a.prompt}\nSkills you cannot read are unavailable here; never block on one unless the task names it.`)
+  args.push('--', ...(a.resume ? [a.resume] : []), `${a.prompt}\nEdit files with apply_patch. Skills you cannot read are unavailable here; never block on one unless the task names it.`)
   return args
 }
 
@@ -352,7 +377,9 @@ export async function runCodexHead($: EngineInterface, head: CodexHead, outer: A
   const repoDirs = await gitReadDirs($, realCwd!, realHome)
   const worktreeDirs = await worktreeGitDirs($, realCwd!)
   const tempDir = await makeCodexTemp($, id)
-  const filesystem = codexFilesystem(realCwd!, { addDirs: union(await realPaths($, head.addDirs), repoDirs), writeDirs, shell: true, guarded: head.guarded }, realHome, homeRead, tempDir, worktreeDirs)
+  const addDirs = union(await realPaths($, head.addDirs), repoDirs)
+  // Each round looks again, so a `.env` made since the last one is closed too.
+  const filesystem = async () => codexFilesystem(realCwd!, { addDirs, writeDirs, shell: true, guarded: head.guarded }, realHome, homeRead, tempDir, worktreeDirs, await codexEnvFiles($, union([realCwd!, ...writeDirs], union(addDirs, worktreeDirs))))
   const baseUrl = codexBaseUrl(await $.fs.read(`${head.env?.CODEX_HOME ?? `${realHome}/.codex`}/config.toml`).catch(() => ''))
   try {
     return await runCodexRounds($, head, filesystem, baseUrl, tempDir, outer, id)
@@ -361,7 +388,7 @@ export async function runCodexHead($: EngineInterface, head: CodexHead, outer: A
   }
 }
 
-async function runCodexRounds($: EngineInterface, head: CodexHead, filesystem: string, baseUrl: string | undefined, tempDir: string, outer: AbortSignal, id: string) {
+async function runCodexRounds($: EngineInterface, head: CodexHead, filesystem: () => Promise<string>, baseUrl: string | undefined, tempDir: string, outer: AbortSignal, id: string) {
   const { task, cwd, maxTurns, minutes } = head
   let model = refusedOnPlan.has(head.model) ? CODEX_PLAN_MODEL : head.model
   const warnings: string[] = model === head.model ? [] : [planWarning(head.model)]
@@ -381,11 +408,17 @@ async function runCodexRounds($: EngineInterface, head: CodexHead, filesystem: s
   const roundOn = async (round: RoundSpec, signal: AbortSignal) => {
     const effort = await effortNow()
     await setRun($, id, { effort })
-    const ran = await runRoundCodex($, { ...round, model, effort, cwd, addDirs: head.addDirs, filesystem, baseUrl, state, env: codexEnv(tempDir, head.env) }, signal, onEvent)
+    const ran = await runRoundCodex($, { ...round, model, effort, cwd, addDirs: head.addDirs, filesystem: await filesystem(), baseUrl, state, env: codexEnv(tempDir, head.env) }, signal, onEvent)
     return { ...ran, effort }
   }
   const runRound = async (round: RoundSpec, signal: AbortSignal) => {
-    const ran = await roundOn(round, signal)
+    let ran = await roundOn(round, signal)
+    if (isConnectionLost(ran.errors) && !state.isCompleted && state.threadId && !signal.aborted) {
+      await setRun($, id, { activity: 'connection lost: continuing the session' })
+      await $.clock.sleep(RECONNECT_MS, { signal }).catch(() => undefined)
+      state.lastError = undefined
+      if (!signal.aborted) ran = await roundOn({ ...round, resume: state.threadId, prompt: round.isHandoff ? round.prompt : continuePrompt([]) }, signal)
+    }
     if (model === CODEX_PLAN_MODEL || !CODEX_PLAN_REFUSAL.test(ran.errors ?? '')) return ran
     // The person's ChatGPT plan does not offer this model: run the Head on the one every plan has, and remember it for the session.
     refusedOnPlan.add(model)
@@ -425,7 +458,7 @@ async function runCodexRounds($: EngineInterface, head: CodexHead, filesystem: s
   const text = formatReport({
     id, model, effort: round.effort, cwd, sessionId, finished: isDone, ending, cap: ended.cap, maxTurns, rounds, turns: state.turns, usd: null, files, denied: state.denied,
     finalText: round.finalText, exit: exitOf(ended, { minutes, stopped }), errors: round.errors,
-    writeDirs: head.writeDirs, engine: 'codex', tokens, warnings, startedAt, endedAt,
+    writeDirs: head.writeDirs, engine: 'codex', tokens, cachedTokens: state.cachedTokens, warnings, startedAt, endedAt,
     reverted: edits.reverted, deleted: edits.deleted, restored: edits.restored, overwritten: edits.overwritten, alsoRan: edits.alsoRan,
   })
   return { text, fullText: round.finalText, isDone, failure: isDone ? undefined : round.errors, files, ending, sessionId }

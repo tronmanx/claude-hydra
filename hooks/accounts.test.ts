@@ -8,7 +8,7 @@ import type { EngineInterface } from 'claude-code'
 import {
   ACCOUNT_SUPPORT, COOLDOWN_DEFAULT_MS, COOLDOWN_MAX_MS, accountEnv, accountOverview, accountsLine, accountsOf, accountsText, addAccount, allCoolingText,
   cooldownFrom, coolingLines, headLine, hideFinished, isAccountName, isQuotaFailure, loginInstructions, parseAccountsArgs, pickAccount, readAccountNames, readCooldowns, recordCooldown, runAccountsCommand,
-  recordUnavailable, refreshLimits, removeAccount, rotateAccounts, rowText, supportsAccounts, switchNote, timeOf, untilText, visibleRuns, withEnv,
+  clearDisprovedLimits, recordUnavailable, refreshLimits, removeAccount, rotateAccounts, rowText, supportsAccounts, switchNote, timeOf, untilText, visibleRuns, withEnv,
 } from './lib/accounts'
 import { resumeTarget } from './lib/format'
 import type { HeadRun } from '../types'
@@ -303,6 +303,23 @@ test('reads Antigravity\'s quota before a hunt and records the spent buckets', a
   const { $, kept } = withHome({ 'accounts-v1': { agy: ['quota-read'] } }, 1_000_000, options => childOf(options.env?.HOME ? usage : ''))
   await refreshLimits($, ['agy', 'codex'])
   expect(kept.get('cooldowns-v1')).toEqual({ 'agy/quota-read#claude': 1_000_000 + 90 * MIN })
+})
+
+test('a live quota reading clears a long limit it disproves, and leaves the rest', async () => {
+  const day = 24 * 60 * MIN
+  const { $, kept } = withHome({ 'cooldowns-v1': {
+    'agy/default#claude': 1_000_000 + day, 'agy/default#gemini': 1_000_000 + day, 'agy/work#claude': 1_000_000 + day, 'agy/default': 1_000_000 + 5 * MIN, 'codex/default': 1_000_000 + day,
+  } }, 1_000_000)
+  await clearDisprovedLimits($, 'agy/default', [
+    { pool: 'claude', window: 'weekly', remaining: 1, resetAt: NaN }, { pool: 'gemini', window: 'weekly', remaining: 0.9, resetAt: 1 }, { pool: 'gemini', window: '5h', remaining: 0, resetAt: 1_000_000 + day },
+  ])
+  expect(Object.keys(kept.get('cooldowns-v1') as object)).toEqual(['agy/default#gemini', 'agy/work#claude', 'agy/default', 'codex/default'])
+  // A failed read proves nothing, and a short cooldown may come from a refusal the quota page does not show.
+  await clearDisprovedLimits($, 'agy/work', [])
+  expect(kept.get('cooldowns-v1')).toHaveProperty('agy/work#claude')
+  await recordCooldown($, 'agy/default#claude', 1_000_000 + 30 * MIN)
+  await clearDisprovedLimits($, 'agy/default', [{ pool: 'claude', window: 'weekly', remaining: 1, resetAt: NaN }])
+  expect(kept.get('cooldowns-v1')).toHaveProperty('agy/default#claude')
 })
 
 test('a quota read that fails never stops a hunt', async () => {

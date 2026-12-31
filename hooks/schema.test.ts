@@ -4,7 +4,7 @@
  */
 
 import { expect, test } from 'claude-code/testing'
-import { extractJson, readReply, schemaFixNote, schemaNote, schemaProblem, validate } from './lib/schema'
+import { extractJson, leftUnread, readReply, schemaFixNote, schemaNote, schemaPart, schemaProblem, validate, weakSources } from './lib/schema'
 
 test('schemaProblem rejects a value that is not a plain object', async () => {
   expect(schemaProblem(null)).toBe('schema must be an object')
@@ -168,4 +168,17 @@ test('readReply reports a missing block', async () => {
 test('readReply reports a block that breaks the schema', async () => {
   const schema = { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] }
   expect(readReply(schema, '```json\n{}\n```')).toEqual({ errors: ['$.name: missing'] })
+})
+
+test('says what a result left unread, and which sources lead nowhere', () => {
+  expect(leftUnread({ findings: [], not_read: ['a.ts', 'b.ts'] })).toContain('left 2 item(s) in `not_read`')
+  expect(leftUnread({ unread_areas: [], read: ['a'] })).toBeUndefined()
+  expect(weakSources({ facts: [{ claim: 'x', source_url: 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc' }, { url: 'https://king.com/' }, { url: 'https://king.com/post/1' }] })).toContain('2 source(s)')
+  expect(weakSources({ homepage: 'https://king.com/', sources: ['https://a.b/c'] })).toBeUndefined()
+})
+
+test('finds the answer format in a task, whatever follows it', () => {
+  const note = schemaNote({ type: 'object', properties: { a: { type: 'string' } } })
+  expect(schemaPart(`do it${note}\n\nAcceptance check: x`)).toBe(note)
+  expect(schemaPart('do it')).toBe('')
 })

@@ -204,6 +204,7 @@ var AGY_ALTERNATES = {
   "gpt-oss-120b": ["gemini-4-hydrogen"]
 };
 var AGY_TOKEN = ".gemini/antigravity-cli/antigravity-oauth-token";
+var AGY_UNIFIED_MARKER = ".gemini/antigravity-unified-session";
 var isEngine = (value) => typeof value === "string" && ENGINES.includes(value);
 var ENGINE_LABEL = { commandcode: "Command Code", codebuddy: "CodeBuddy", codex: "Codex", agy: "Antigravity", workbuddy: "WorkBuddy", opencode: "OpenCode" };
 var ENGINE_BIN = { commandcode: "commandcode", codebuddy: "codebuddy", codex: "codex", agy: "agy", workbuddy: "codebuddy", opencode: "opencode" };
@@ -600,6 +601,7 @@ var HOME_READ_DIRS = [
   ".local/share/mise",
   ".local/bin",
   ".local/lib",
+  ".local/share/uv/python",
   "Library/Python",
   ".gem",
   ".gradle/caches",
@@ -628,10 +630,11 @@ async function homeReadDirs($, home) {
   const found = await Promise.all(wanted.map((dir) => $.fs.exists(`${trimSlash(home)}/${dir}`).catch(() => false)));
   return wanted.filter((_, index) => found[index]);
 }
+var ELSEWHERE = "Pass the project folder in `cwd`, or open Claude Code there.";
 var homeHeadRefusal = (cwd, home) => {
   const dir = trimSlash(cwd);
-  if (dir === "/" || /^[A-Za-z]:\/?$/.test(dir)) return `${cwd} is the root of the disk. Open Claude Code in a project folder and run the Head there.`;
-  if (home && isWithin(trimSlash(home), dir)) return `${cwd} is your home folder${trimSlash(home) === dir ? "" : " or holds it"}. Open Claude Code in a project folder and run the Head there.`;
+  if (dir === "/" || /^[A-Za-z]:\/?$/.test(dir)) return `${cwd} is the root of the disk. ${ELSEWHERE}`;
+  if (home && isWithin(trimSlash(home), dir)) return `${cwd} is your home folder${trimSlash(home) === dir ? "" : " or holds it"}. ${ELSEWHERE}`;
   return void 0;
 };
 var shellQuote = (text) => `'${text.replace(/'/g, `'\\''`)}'`;
@@ -640,6 +643,7 @@ var strictGuardCommand = (pluginRoot2, policyFile, python2) => [...python2, "-I"
 var windowsQuote = (text) => `"${text.replace(/"/g, '""')}"`;
 
 // hooks/lib/format.ts
+var shortModel = (model) => model.split("/").pop() ?? model;
 var SPINNER = "\u280B\u2819\u2839\u2838\u283C\u2834\u2826\u2827\u2807\u280F";
 var clockOf = (ms) => {
   const total = Math.max(0, Math.floor(ms / 1e3));
@@ -660,7 +664,14 @@ var addTokens = (a, b) => {
   const [inB, outB] = tokenPair(b);
   return inA + outA + inB + outB > 0 ? tokensText(inA + inB, outA + outB) : void 0;
 };
-var nowLine = (run) => run.state === "done" ? `done${run.costUsd !== void 0 ? ` \xB7 $${run.costUsd.toFixed(4)}` : run.tokens ? ` \xB7 ${run.tokens}` : ""}` : run.activity ?? run.state;
+var compactNumber = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n));
+var nowLine = (run) => run.state === "done" ? ["done", run.tokens, run.costUsd !== void 0 && (run.costUsd > 0 || !run.tokens) ? `$${run.costUsd.toFixed(4)}` : ""].filter(Boolean).join(" \xB7 ") : run.activity ?? run.state;
+var QUIET_MS = 5 * 6e4;
+var quietText = (run, now) => {
+  const since = run.lastStepAt ?? run.startedAt;
+  if (run.state !== "running" || since === void 0 || now - since < QUIET_MS || run.check?.state === "running") return "";
+  return `no tool call for ${Math.floor((now - since) / 6e4)} min`;
+};
 var CODEBUDDY_NO_SPEND = "CodeBuddy counts credits, not dollars, so Hydra shows tokens per Head instead of spend.";
 var CODEX_NO_SPEND = "Codex runs on your ChatGPT plan, not dollars, so Hydra shows tokens per Head instead of spend.";
 var AGY_NO_SPEND = "Antigravity runs on your Google account quota, not dollars, so Hydra shows tokens per Head instead of spend.";
@@ -728,13 +739,14 @@ var countsOf = (run) => {
   const turns = isNearCap(run) ? `${Math.min(run.turns, run.maxTurns)}/${run.maxTurns} turns` : `${turnsOf(run)} turns`;
   return progress ? `${progress.done}/${progress.total} files \xB7 ${turns}` : turns;
 };
-var scopeLines = (cwd, expected, files, beside = []) => {
+var scopeLines = (cwd, expected, files, beside = [], shared = []) => {
   if (expected.length === 0) return [];
   const changed = [...new Set(files.map((file) => relativeTo(cwd, file)))];
-  const missed = expected.filter((file) => !changed.includes(file));
+  const missed = expected.filter((file) => !changed.includes(file) && !shared.includes(file));
   const extra = changed.filter((file) => !expected.includes(file));
   return [
     `named files: ${expected.length - missed.length}/${expected.length} changed`,
+    ...shared.length > 0 ? [`named to another Head too, so either may have written them: ${shared.join(", ")}`] : [],
     ...missed.length > 0 ? [`\u26A0 named but not changed: ${missed.join(", ")}`] : [],
     ...missed.length === expected.length ? renamedHint(missed, extra) : [],
     // Heads that shared the folder may have written those files: the line would blame this Head for their work.
@@ -773,7 +785,9 @@ var listRuns = (list, now, isLiveProcess, position = () => 0, limit = 0) => list
   const suffix = place % 100 >= 11 && place % 100 <= 13 ? "th" : place % 10 === 1 ? "st" : place % 10 === 2 ? "nd" : place % 10 === 3 ? "rd" : "th";
   const queue = place ? ` \xB7 ${place}${suffix} in line, ${limit} slots all busy` : "";
   const hunt = run.hunt;
-  return `${run.id} \xB7 ${run.state}${queue}${ghost}${hunt ? ` \xB7 hunt ${hunt}` : ""} \xB7 ${countsOf(run)} \xB7 ${elapsedOf(run, now)} \xB7 ${nowLine(run)} \xB7 ${run.task.slice(0, 80)}`;
+  const engine = run.engine ? ` \xB7 ${run.engine} ${shortModel(run.model)}` : "";
+  const quiet = quietText(run, now);
+  return `${run.id} \xB7 ${run.state}${queue}${ghost}${hunt ? ` \xB7 hunt ${hunt}` : ""}${engine} \xB7 ${countsOf(run)} \xB7 ${elapsedOf(run, now)} \xB7 ${nowLine(run)}${quiet ? ` \xB7 ${quiet}` : ""} \xB7 ${run.task.slice(0, 80)}`;
 }).join("\n");
 var tokensText = (inputTokens, outputTokens) => {
   const short = (n) => n >= 1e4 ? `${Math.round(n / 1e3)}k` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n);
@@ -815,12 +829,33 @@ var overlappingHeads = (runs2, head) => {
   const end = head.endedAt ?? startedAt;
   return runs2.filter((run) => run.id !== id && run.cwd !== void 0 && run.startedAt !== void 0).filter((run) => isWithin(run.cwd, cwd) || isWithin(cwd, run.cwd)).filter((run) => run.startedAt <= end && (run.endedAt ?? end) >= startedAt).map((run) => run.id.replace(RETRY_SUFFIX, "")).filter((name, index, names) => name !== id.replace(RETRY_SUFFIX, "") && names.indexOf(name) === index);
 };
+var claimedFiles = (runs2, head) => {
+  const names = overlappingHeads(runs2, head);
+  return runs2.filter((run) => names.includes(run.id.replace(RETRY_SUFFIX, "")) && run.cwd !== void 0).flatMap((run) => (run.expected ?? []).map((file) => canonical(file.startsWith("/") || isWindowsPath(file) ? file : `${run.cwd}/${file}`)));
+};
 var RETRY_SUFFIX = /-json\d*$/;
 var folderOf = (file) => file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : ".";
 var renamedHint = (missed, extra) => {
   const folders = new Set(missed.map(folderOf));
   const nearby = extra.filter((file) => folders.has(folderOf(file)));
   return missed.length > 0 && nearby.length === missed.length ? [`\u26A0 it wrote ${nearby.length} unnamed file(s) in the same folder(s), maybe the named ones under other names: ${nearby.join(", ")}`] : [];
+};
+var NOT_FINISHED = /\b(?:not (?:yet )?(?:met|done|implemented|complete|audited)|incomplete|could not (?:finish|complete)|still needs? (?:a|to be|work))\b/i;
+var incompleteLine = (text) => {
+  let section = false;
+  let isFenced = false;
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line.startsWith("```")) {
+      isFenced = !isFenced;
+      continue;
+    }
+    if (isFenced || /^["'{}[\]]/.test(line)) continue;
+    const plain = line.replace(/^[#*_\s]+/, "");
+    if (/^#{1,6}\s+/.test(line) || /^(?:done|changed|notes|unverified)\b[*_]*\s*(?::|$)/i.test(plain)) section = /^(?:notes|unverified)\b/i.test(plain);
+    if (section && NOT_FINISHED.test(line)) return `\u26A0 the Head says: ${line.slice(0, 300)}`;
+  }
+  return void 0;
 };
 var REPORT_HEAD_CHARS = 5e3;
 var REPORT_TAIL_CHARS = 3e3;
@@ -884,13 +919,29 @@ var withOutsideFiles = (report, cwd, files, writeDirs) => {
   const cleaned = summary.replace(/^⚠ WROTE OUTSIDE THE PROJECT \(\d+\): [^\n]*(?:\n|$)/m, "");
   return cleaned.replace(EDITED_LINE, (match) => warning + match) + report.slice(summary.length);
 };
-var attributeFiles = (cwd, named, changed, times, checked) => {
+var attributeFiles = (cwd, named, changed, times, checked, expected = [], claimed = []) => {
   const clean = (file) => relativeTo(cwd, file);
   const allowed = (file) => !/(?:^|\/)(?:\.commandcode|\.codebuddy|\.workbuddy|\.opencode)(?:\/|$)/.test(clean(file));
-  const edits = [...new Set(named.map(clean).filter(allowed))];
-  const others = [...new Set(changed.map(clean).filter(allowed))].filter((file) => !edits.includes(file));
+  const touched = [...new Set(named.map(clean).filter(allowed))];
+  const others = [...new Set(changed.map(clean).filter(allowed))].filter((file) => !touched.includes(file));
   const check = others.filter((file) => times[file] !== void 0 && times[file] === checked[file]);
-  return { edits, check, folder: others.filter((file) => !check.includes(file)) };
+  const given = others.filter((file) => !check.includes(file) && times[file] !== void 0 && expected.includes(file));
+  const shared = given.filter((file) => claimed.some((other) => clean(other) === file));
+  const edits = [...touched, ...given.filter((file) => !shared.includes(file))];
+  return { edits, check, shared, folder: others.filter((file) => !check.includes(file) && !edits.includes(file)) };
+};
+var OVERWRITTEN_LABEL = "\u26A0 changed files that already had uncommitted edits before this Head started";
+var withOwnOverwrites = (report, edits) => {
+  const summary = summaryOfReport(report);
+  return summary.replace(new RegExp(`^${OVERWRITTEN_LABEL}: (.*)$`, "m"), (_, list) => {
+    const files = list.split(", ");
+    const own = files.filter((file) => edits.includes(file));
+    const others = files.filter((file) => !edits.includes(file));
+    return [
+      ...own.length ? [`${OVERWRITTEN_LABEL}: ${own.join(", ")}`] : [],
+      ...others.length ? [`had uncommitted edits at the start and changed again during this Head, maybe by someone else: ${others.join(", ")}`] : []
+    ].join("\n");
+  }) + report.slice(summary.length);
 };
 var priorEditStats = (cwd, stats, before) => {
   const prior = new Set(Object.keys(before).map((file) => relativeTo(cwd, file)));
@@ -903,7 +954,7 @@ ${label}: ${files.slice(0, 8).join(", ")}${files.length > 8 ? ` and ${files.leng
   const summary = summaryOfReport(report);
   const listed = new Set([...summary.matchAll(new RegExp(`^${FOLDER_LABEL}: (.*)$`, "gm"))].flatMap((match) => match[1].split(", ")));
   const unlisted = folder.filter((file) => !listed.has(file));
-  return summary.replace(EDITED_LINE, (match) => match + line("check wrote", check) + line(FOLDER_LABEL, unlisted)) + report.slice(summary.length);
+  return summary.replace(EDITED_LINE, (match) => match + line("changed while the check ran (by the check, or by someone else)", check) + line(FOLDER_LABEL, unlisted)) + report.slice(summary.length);
 };
 var parseDiffStat = (numstat, untracked) => {
   const stats = {};
@@ -949,9 +1000,10 @@ var formatReport = (head) => {
   const folderFiles = head.wrote === false ? [...new Set(head.files.map((file) => relativeTo(head.cwd, file)))] : [];
   const lines = [
     ...damageLines({ ...head, files: ownFiles }),
-    `head ${head.id} \xB7 ${head.model}${head.effort ? ` \xB7 effort ${head.effort}` : ""} \xB7 ${head.finished ? "finished" : "NOT finished"} \xB7 exit ${head.exit} \xB7 ${head.rounds} round(s) \xB7 ${turns} turns \xB7 ${head.tokens ?? `$${(head.usd ?? 0).toFixed(4)}`}${took}`,
+    `head ${head.id} \xB7 ${head.model}${head.effort ? ` \xB7 effort ${head.effort}${head.askedEffort && head.askedEffort !== head.effort ? ` (asked ${head.askedEffort}; the model has no such level)` : ""}` : ""} \xB7 ${head.finished ? "finished" : "NOT finished"} \xB7 exit ${head.exit} \xB7 ${head.rounds} round(s) \xB7 ${turns} turns \xB7 ${head.tokens ?? `$${(head.usd ?? 0).toFixed(4)}`}${took}`,
     `session ${head.sessionId ?? "none"} (${resumeCommand(head.engine ?? DEFAULT_ENGINE)} ${head.sessionId ?? "<id>"}) \xB7 cwd ${head.cwd}`
   ];
+  if (head.cachedTokens) lines.push(`${compactNumber(head.cachedTokens)} of the input tokens were read from cache`);
   const stop = head.finished ? void 0 : stopLine({ ...head, files: ownFiles });
   if (stop) lines.push(stop);
   if (head.rulesNote) lines.push(`rules: ${head.rulesNote}`);
@@ -966,7 +1018,7 @@ var formatReport = (head) => {
   if (head.reverted && head.reverted.length > 0) lines.push(`\u26A0 put back to the committed version during this Head (uncommitted edits there are gone): ${head.reverted.map((file) => relativeTo(head.cwd, file)).join(", ")}`);
   if (head.deleted && head.deleted.length > 0) lines.push(`deleted during this Head (had uncommitted edits or were new at the start): ${head.deleted.map((file) => relativeTo(head.cwd, file)).join(", ")}`);
   if (head.restored && head.restored.length > 0) lines.push(`\u26A0 rewritten during this Head and now identical to the committed version (if anyone edited them while it ran, those edits are gone): ${head.restored.map((file) => relativeTo(head.cwd, file)).join(", ")}`);
-  if (head.overwritten && head.overwritten.length > 0) lines.push(`\u26A0 changed files that already had uncommitted edits before this Head started: ${head.overwritten.map((file) => relativeTo(head.cwd, file)).join(", ")}`);
+  if (head.overwritten && head.overwritten.length > 0) lines.push(`${OVERWRITTEN_LABEL}: ${head.overwritten.map((file) => relativeTo(head.cwd, file)).join(", ")}`);
   if (head.alsoRan && head.alsoRan.length > 0) lines.push(`\u26A0 ${head.alsoRan.join(", ")} also ran in this folder during this Head; the edited list may include their files`);
   const refused = head.denied.filter((d) => d.tool !== "sandbox");
   const sandboxed = head.denied.filter((d) => d.tool === "sandbox");
@@ -1011,6 +1063,16 @@ ${ran.stderr}`;
   return { kind: "failed", exitCode: ran.exitCode, tail, seconds };
 };
 var checkMinutesOf = (value) => typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.min(value, CHECK_MAX_MINUTES) : CHECK_DEFAULT_MINUTES;
+var READS_ALL = /\|\s*(?:tail|tee|cat|xcpretty|xcbeautify)\b[^|;&]*$/;
+var HIDES_EXIT = /\|\s*(tail|head|grep|tee|cat|sed|awk|xcpretty|xcbeautify)\b[^|;&]*(?:$|&&|;)/;
+var checkScript = (check) => READS_ALL.test(check.trim()) && !/pipefail|pipestatus|\bgrep\b/i.test(check) ? `if (set -o pipefail) 2>/dev/null; then set -o pipefail; elif command -v bash >/dev/null; then exec bash -o pipefail -c "$1"; fi
+${check}` : check;
+var checkWarning = (check, isWindows = false) => {
+  if (/pipefail|pipestatus/i.test(check) || !isWindows && checkScript(check) !== check) return void 0;
+  const hides = HIDES_EXIT.exec(check)?.[1];
+  return hides ? `the check pipes into \`${hides}\`, whose exit code hides a failure before it: a pass proves little` : void 0;
+};
+var isZshCheck = (check) => /\$\{?pipestatus\b/.test(check);
 var checkQueues = /* @__PURE__ */ new Map();
 async function runCheck($, check, cwd, minutes, options) {
   const git = await $.process.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], { timeoutMs: 1e4 }).catch(() => void 0);
@@ -1044,12 +1106,14 @@ async function runCheck($, check, cwd, minutes, options) {
     }
     if (options?.signal?.aborted) return { kind: "unknown", reason: "the Head was stopped", tail: "" };
     if (previous) await options?.onStart?.();
-    const argv = await platformOf($) === "windows" ? ["cmd", "/d", "/s", "/c", check] : ["/bin/sh", "-c", check];
+    const isWindows = await platformOf($) === "windows";
+    const argv = isWindows ? ["cmd", "/d", "/s", "/c", check] : [isZshCheck(check) ? "/bin/zsh" : "/bin/sh", "-c", checkScript(check), "check", check];
     const startedAt = await $.clock.now();
     const ran = await $.process.run(argv, { cwd, timeoutMs: Math.min(Math.max(Math.round(minutes * 6e4), 1), CHECK_MAX_MINUTES * 6e4) }).catch((error) => error);
     const seconds = Math.round((await $.clock.now() - startedAt) / 1e3);
     if (ran instanceof Error || !ran) return { kind: "unknown", reason: `it did not finish within ${minutes} min or could not start (${String(ran).slice(0, 120)})`, tail: "" };
-    return outcomeOf(ran, seconds);
+    const outcome = outcomeOf(ran, seconds);
+    return isWindows && outcome.kind === "passed" ? { ...outcome, isWindows } : outcome;
   } finally {
     release();
     if (checkQueues.get(key) === queued) checkQueues.delete(key);
@@ -1100,6 +1164,8 @@ var checkedEdits = (check, files, cwd) => files.map((file) => relativeTo(cwd, fi
 var checkLines = (check, outcome, rounds, edits) => {
   const label = outcome.kind === "passed" ? `\u2713 passed (${outcome.seconds}s)` : outcome.kind === "failed" ? `\u2717 FAILED, exit ${outcome.exitCode} (${outcome.seconds}s)` : `? UNKNOWN, ${outcome.reason}: run it yourself`;
   const lines = [`check: \`${check}\` ${label}${rounds.length > 1 ? ` \xB7 ${rounds.length} tries: ${rounds.map((round) => round.kind === "passed" ? "\u2713" : round.kind === "failed" ? "\u2717" : "?").join(" ")}` : ""}`];
+  const warning = outcome.kind === "passed" ? checkWarning(check, outcome.isWindows) : void 0;
+  if (warning) lines.push(`\u26A0 ${warning}`);
   if (edits.length > 0) lines.push(`\u26A0 the check ran code this Head changed (${edits.join(", ")}): read those changes before trusting the result`);
   return lines;
 };
@@ -1113,11 +1179,17 @@ ${lines.join("\n")}${rest}${output ? `
 --- check output (last lines) ---
 ${output}` : ""}`;
 };
+var namesFile = (output, file) => {
+  const name = file.split("/").pop() ?? file;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return output.includes(file) || name.length > 4 && name.includes(".") && new RegExp(`(^|[^\\w.-])${escaped}(?![\\w-])`, "m").test(output);
+};
 var UNFINISHED_BUT_CHECKABLE = /* @__PURE__ */ new Set(["stalled", "capped", "timeout", "blocked"]);
 var isCheckable = (result) => result.isDone || UNFINISHED_BUT_CHECKABLE.has(result.ending ?? "") && (result.files?.length ?? 0) > 0;
 var UNFINISHED_PASS = "the Head did not report HEAD DONE, but the check passed: read its last message for what it left undone";
 async function checkHead(steps) {
   const startedAt = await steps.now();
+  let waited = 0;
   const edited = [];
   const outside = [];
   const warnings = () => outside.length ? [`\u26A0 the fix round changed files outside \`files\`: ${outside.join(", ")}`] : [];
@@ -1126,6 +1198,13 @@ async function checkHead(steps) {
   const efforts = [effort ?? DEFAULT_EFFORT];
   let result = await steps.run();
   const reports = [result.text];
+  const texts = [result.fullText ?? ""];
+  const relative = (file) => relativeTo(steps.cwd, file).replace(/^\.\//, "");
+  const named = (steps.files ?? []).map(relative);
+  const ownFiles = async (files) => {
+    const written = steps.written ? (await steps.written()).map(relative) : void 0;
+    return written ? [.../* @__PURE__ */ new Set([...written, ...files.map(relative).filter((file) => named.includes(file))])] : files.map(relative);
+  };
   const report = () => reports.map((text, index) => index === 0 ? text : `--- fix round ${index} ---
 ${text}`).join("\n");
   const effortLines = () => efforts.length > 1 ? [`effort: ${efforts.join(" \u2192 ")} (raised after each failed check)`] : [];
@@ -1136,26 +1215,44 @@ ${text}`).join("\n");
       return { result: { ...result, files: edited, text: withSummary(report(), [`check: \`${steps.check}\` ${line}`, ...warnings(), ...effortLines()]) }, outcome: tries.at(-1) };
     }
     await steps.onStep?.(`check: ${steps.check}`);
-    const outcome = await steps.runCheck();
+    let outcome = await steps.runCheck();
+    const mine = await ownFiles(edited);
+    if (outcome.kind === "failed" && steps.othersFiles && !steps.isAborted()) {
+      const isMine = [...named, ...mine].some((file) => namesFile(outcome.tail, file));
+      let theirs = await steps.othersFiles(outcome.tail);
+      if (theirs.length > 0 || !isMine) {
+        const pause = await steps.waitForOthers?.() ?? 0;
+        waited += pause;
+        if (pause > 0 && !steps.isAborted()) {
+          await steps.onStep?.(`check again: ${steps.check}`);
+          outcome = await steps.runCheck();
+          theirs = outcome.kind === "failed" ? await steps.othersFiles(outcome.tail) : [];
+        }
+      }
+      if (outcome.kind === "failed" && theirs.length > 0) {
+        const { tail } = outcome;
+        if (![...named, ...mine].some((file) => namesFile(tail, file))) outcome = { kind: "unknown", reason: `it fails in files given to another Head (${theirs.slice(0, 4).join(", ")})`, tail };
+      }
+    }
     tries.push(outcome);
-    const minutesLeft = steps.minutes - Math.floor((await steps.now() - startedAt) / 6e4);
+    const minutesLeft = steps.minutes - Math.floor((await steps.now() - startedAt - waited) / 6e4);
     if (outcome.kind !== "failed" || result.ending === "blocked" || tries.length > CHECK_FIX_ROUNDS || minutesLeft < 1 || steps.isAborted()) {
-      const lines = checkLines(steps.check, outcome, tries, outcome.kind === "unknown" ? [] : checkedEdits(steps.check, edited, steps.cwd));
+      const lines = checkLines(steps.check, outcome, tries, outcome.kind === "unknown" ? [] : checkedEdits(steps.check, mine, steps.cwd));
       lines.push(...warnings());
       lines.push(...effortLines());
       if (outcome.kind === "passed" && !result.isDone) lines.push(result.ending === "blocked" ? "\u26A0 the Head said it was blocked, but the check passed" : `\u26A0 ${UNFINISHED_PASS}`);
-      return { result: { ...result, ...outcome.kind === "passed" && result.ending === "blocked" ? { isDone: true } : {}, files: edited, text: withSummary(report(), lines, outcome.kind === "passed" ? void 0 : outcome.tail) }, outcome };
+      return { result: { ...result, ...outcome.kind === "passed" && result.ending === "blocked" ? { isDone: true } : {}, ...texts.length > 1 && texts[0].trim() ? { earlierText: texts[0] } : {}, files: edited, text: withSummary(report(), lines, outcome.kind === "passed" ? void 0 : outcome.tail) }, outcome };
     }
     const nextEffort = raisedEffort(effort);
     if (nextEffort && nextEffort !== (effort ?? DEFAULT_EFFORT)) efforts.push(nextEffort);
     effort = nextEffort;
     await steps.onStep?.(`check failed (exit ${outcome.exitCode}): sending it back`);
-    result = await steps.run({ note: fixNote(steps.check, outcome, edited.map((file) => relativeTo(steps.cwd, file)), steps.files, steps.task), effort, minutes: minutesLeft });
-    if (steps.files?.length) for (const file of result.files ?? []) {
-      const rel = relativeTo(steps.cwd, file).replace(/^\.\//, "");
-      if (!steps.files.some((named) => rel === relativeTo(steps.cwd, named).replace(/^\.\//, "")) && !outside.includes(rel)) outside.push(rel);
+    result = await steps.run({ note: fixNote(steps.check, outcome, mine, steps.files, steps.task), effort, minutes: minutesLeft });
+    if (named.length) for (const file of await ownFiles(result.files ?? [])) {
+      if (!named.includes(file) && !(steps.written && mine.includes(file)) && !outside.includes(file)) outside.push(file);
     }
     reports.push(result.text);
+    texts.push(result.fullText ?? "");
   }
 }
 
@@ -1223,6 +1320,15 @@ var rowLine = (run) => {
 var WORKBUDDY_LOGIN = `CODEBUDDY_CONFIG_DIR=~/${WORKBUDDY_CONFIG} ACC_PRODUCT_CONFIG_PATH=~/${WORKBUDDY_PRODUCT} codebuddy`;
 var WORKBUDDY_NO_PRODUCT = `Install the WorkBuddy app and sign in once; it creates ~/${WORKBUDDY_PRODUCT}.`;
 var WORKBUDDY_SIGNED_OUT = `WorkBuddy Heads are not signed in. Run \`${WORKBUDDY_LOGIN}\` in a terminal, type /login and finish signing in, then try again.`;
+async function agySignedIn($, home, dir) {
+  const exists = (path) => $.fs.exists(path).catch(() => false);
+  if (dir) return exists(`${dir}/${AGY_TOKEN}`);
+  if (await exists(`${home}/${AGY_TOKEN}`) && !await exists(`${home}/${AGY_UNIFIED_MARKER}`)) return true;
+  const agy = await commandOf($, "agy");
+  const help = await $.process.run([...agy, "login", "--help"], { timeoutMs: 15e3 }).catch(() => void 0);
+  if (!help || !`${help.stdout}${help.stderr}`.includes("--status")) return void 0;
+  return $.process.run([...agy, "login", "--status"], { timeoutMs: 15e3 }).then((ran) => ran.exitCode === 0, () => void 0);
+}
 var OPENCODE_MAJOR = 2;
 var majorOf = (text) => {
   const found = /(\d+)\.\d+(?:\.\d+)?/.exec(text);
@@ -1269,7 +1375,7 @@ async function engineChecks($, engine, home) {
 var USAGE_COMMAND = "hydra-usage";
 var HEAD_TOOL = "mcp__hydra__head";
 var HUNT_TOOL = "mcp__hydra__hunt";
-var HUNT_RULE = `- Several Heads for one step (readers over an area, the pieces of one change) go out as ONE ${HUNT_TOOL} call, not many ${HEAD_TOOL} calls: they start together, and you get one merged result with each Head's status, check and edited files, the list of Heads that did not finish, and a file per full report. Give it a \`schema\` whenever you will merge, count or compare what comes back (\`schema\` works on a single ${HEAD_TOOL} call too), and \`refute: true\` when a wrong result would cost more than a second Head. Calling it again under the same \`name\` runs only the Heads that failed or whose task changed.`;
+var HUNT_RULE = `- Several Heads for one step (readers over an area, the pieces of one change) go out as ONE ${HUNT_TOOL} call, not many ${HEAD_TOOL} calls: they start together, and you get one merged result with each Head's status, check and edited files, the list of Heads that did not finish, and a file per full report. Give it a \`schema\` whenever you will merge, count or compare what comes back (\`schema\` works on a single ${HEAD_TOOL} call too), and \`refute: true\` when a wrong result would cost more than a second Head. Calling it again under the same \`name\` runs only the Heads that failed or whose task changed. A brief that names a path outside every Head's folders is refused once: pass the folder in \`addDirs\`, or send the same hunt again when the path is only mentioned.`;
 var RAMPAGE_RULES = `- The person asked for the most thorough and correct result. Head usage is not the limit here; your own context is. Where these rules and the Hydra rules above disagree, these win.
 - Every substantive task runs as the phases below. Each phase is one ${HUNT_TOOL} call, and you read its result before you start the next: never skip ahead because a task looks simple. Work alone only on conversation and trivial edits.
   1. Understand. Readers, one per subsystem or question, told to change no files, with a \`schema\` for the facts they return (each with file and line). No design and no edit before you have read this result.
@@ -1431,7 +1537,9 @@ async function preflight($, engine = DEFAULT_ENGINE) {
   if (engine === "codex" && problems.length === 0 && !await canRun($, "codex", ["login", "status"])) {
     problems.push("Codex is not signed in. Run `codex login` in a terminal (`codex login --device-auth` on a remote machine), then try again.");
   }
-  if (engine === "agy" && problems.length === 0 && !(home && await $.fs.exists(`${home}/${AGY_TOKEN}`).catch(() => false))) {
+  const agySignIn = engine === "agy" && problems.length === 0 ? await agySignedIn($, home) : true;
+  if (agySignIn === false) problems.push("Antigravity is not signed in. Run `agy` once in a terminal (choose Google OAuth), then try again.");
+  if (agySignIn === void 0) {
     const keyring = await platformOf($) === "darwin" ? "the macOS keychain" : "the system keyring";
     warnings.push(`Antigravity keeps its sign-in in ${keyring} here, so Hydra cannot check it before a Head starts. If a Head stops with "not signed in", run \`agy\` once in a terminal.`);
   }
@@ -1515,7 +1623,19 @@ async function refreshHeads($) {
   await refreshStatus($);
 }
 async function setRun($, id, change) {
-  await updateRuns($, (list) => list.map((run) => run.id === id ? { ...run, ...typeof change === "function" ? change(run) : change } : run));
+  const now = await $.clock.now();
+  await updateRuns($, (list) => list.map((run) => {
+    if (run.id !== id) return run;
+    const changed = typeof change === "function" ? change(run) : change;
+    return { ...run, ...changed, ...changed.steps ? { lastStepAt: now } : {} };
+  }));
+}
+async function projectRoot($) {
+  const root = await $.session.root();
+  const home = await homeOf($).catch(() => "");
+  if (!home || !homeHeadRefusal(root, home)) return root;
+  const cwd = await $.session.cwd().catch(() => root);
+  return homeHeadRefusal(cwd, home) ? root : cwd;
 }
 var HEAD_RULES = `
 
@@ -1808,7 +1928,231 @@ var forgetChangedFiles = (id) => {
   ownEdits.delete(id);
 };
 
+// hooks/lib/schema.ts
+var isPlainObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+var actualType = (value) => {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+};
+var matchesType = (type, value) => {
+  if (type === "object") return isPlainObject(value);
+  if (type === "array") return Array.isArray(value);
+  if (type === "string") return typeof value === "string";
+  if (type === "number") return typeof value === "number" && Number.isFinite(value);
+  if (type === "integer") return typeof value === "number" && Number.isInteger(value);
+  if (type === "boolean") return typeof value === "boolean";
+  if (type === "null") return value === null;
+  return false;
+};
+var walk = (schema, value, path, errors) => {
+  if (errors.length >= 20) return;
+  const types = schema.type === void 0 ? void 0 : Array.isArray(schema.type) ? schema.type : [schema.type];
+  if (types !== void 0 && !types.some((type) => matchesType(type, value))) {
+    errors.push(`${path}: expected ${types.join(" or ")}, got ${actualType(value)}`);
+    return;
+  }
+  if (schema.enum !== void 0 && !schema.enum.some((entry) => entry === value)) {
+    errors.push(`${path}: must be one of ${JSON.stringify(schema.enum)}`);
+    if (errors.length >= 20) return;
+  }
+  if (isPlainObject(value)) {
+    for (const name of schema.required ?? []) {
+      if (!Object.prototype.hasOwnProperty.call(value, name) || value[name] === void 0) {
+        errors.push(`${path}.${name}: missing`);
+        if (errors.length >= 20) return;
+      }
+    }
+    const properties = schema.properties ?? {};
+    for (const key of Object.keys(properties)) {
+      if (!Object.prototype.hasOwnProperty.call(value, key) || value[key] === void 0) continue;
+      const child = properties[key];
+      if (child === void 0) continue;
+      walk(child, value[key], `${path}.${key}`, errors);
+      if (errors.length >= 20) return;
+    }
+    if (schema.additionalProperties === false) {
+      for (const key of Object.keys(value)) {
+        if (Object.prototype.hasOwnProperty.call(properties, key)) continue;
+        errors.push(`${path}.${key}: not allowed`);
+        if (errors.length >= 20) return;
+      }
+    }
+  }
+  if (Array.isArray(value)) {
+    if (schema.minItems !== void 0 && value.length < schema.minItems) {
+      errors.push(`${path}: needs at least ${schema.minItems} item(s)`);
+      if (errors.length >= 20) return;
+    }
+    if (schema.maxItems !== void 0 && value.length > schema.maxItems) {
+      errors.push(`${path}: takes at most ${schema.maxItems} item(s)`);
+      if (errors.length >= 20) return;
+    }
+    const itemSchema = schema.items;
+    if (itemSchema !== void 0) {
+      for (let index = 0; index < value.length; index += 1) {
+        walk(itemSchema, value[index], `${path}[${index}]`, errors);
+        if (errors.length >= 20) return;
+      }
+    }
+  }
+};
+var fencedBlocks = (text) => {
+  const blocks = [];
+  let lang;
+  let body = [];
+  for (const raw of text.split("\n")) {
+    const line = raw.trimStart();
+    if (!line.startsWith("```")) {
+      if (lang !== void 0) body.push(raw);
+      continue;
+    }
+    if (lang === void 0) {
+      lang = line.slice(3);
+      body = [];
+    } else {
+      blocks.push({ lang, body: body.join("\n") });
+      lang = void 0;
+      body = [];
+    }
+  }
+  return blocks;
+};
+var matchBrace = (text, start) => {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === "{") depth += 1;
+    else if (char === "}") {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+};
+var parseBlock = (body) => {
+  try {
+    return { value: JSON.parse(body.trim()) };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { error: `the JSON block does not parse: ${message.slice(0, 160)}` };
+  }
+};
+var braceJson = (text) => {
+  const pairs = [];
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] !== "{") continue;
+    const end = matchBrace(text, index);
+    if (end !== -1) pairs.push({ start: index, end });
+  }
+  const topLevel = pairs.filter((pair) => !pairs.some((other) => other.start < pair.start && other.end > pair.end)).sort((left, right) => right.start - left.start);
+  for (const pair of topLevel) {
+    try {
+      return { value: JSON.parse(text.slice(pair.start, pair.end + 1)) };
+    } catch {
+      continue;
+    }
+  }
+  return void 0;
+};
+var schemaProblem = (schema) => {
+  if (!isPlainObject(schema)) return "schema must be an object";
+  if (schema.type !== "object") return 'schema needs "type": "object" at its root';
+  const properties = schema.properties;
+  if (!isPlainObject(properties) || Object.keys(properties).length === 0) return 'schema needs "properties"';
+  const required = schema.required;
+  if (required !== void 0 && (!Array.isArray(required) || required.some((name) => typeof name !== "string"))) return '"required" must be a list of property names';
+  if (Array.isArray(required)) {
+    for (const name of required) {
+      if (typeof name === "string" && !Object.prototype.hasOwnProperty.call(properties, name)) return `"required" names "${name}", which is not in "properties"`;
+    }
+  }
+  if (JSON.stringify(schema).length > 6e3) return "schema is too large (over 6000 characters)";
+  return void 0;
+};
+var validate = (schema, value, path = "$") => {
+  const errors = [];
+  walk(schema, value, path, errors);
+  return errors.slice(0, 20);
+};
+var extractJson = (text) => {
+  const blocks = fencedBlocks(text);
+  const jsonBlocks = blocks.filter((block) => /^json$/i.test(block.lang.trim()));
+  const jsonBlock = jsonBlocks[jsonBlocks.length - 1];
+  if (jsonBlock !== void 0) return parseBlock(jsonBlock.body);
+  const fenced = blocks.filter((block) => {
+    const body = block.body.trim();
+    return body.startsWith("{") || body.startsWith("[");
+  });
+  const fencedBlock = fenced[fenced.length - 1];
+  if (fencedBlock !== void 0) return parseBlock(fencedBlock.body);
+  const braced = braceJson(text);
+  if (braced !== void 0) return braced;
+  return { error: "no JSON block in the reply" };
+};
+var schemaNote = (schema) => `${SCHEMA_START} put your result in ONE fenced \`\`\`json block near the end of your final reply, before the line that ends the run. It must be valid JSON that matches this schema; keep every string short and factual, and use file paths relative to the project. Anything you write outside that block is read by a person, not parsed.
+
+\`\`\`json-schema
+${JSON.stringify(schema, null, 1)}
+\`\`\``;
+var UNREAD_KEY = /^(?:not|un)_?(?:read|checked|audited|verified|reviewed|covered)(?:_?(?:files|areas|parts))?$/i;
+var leftUnread = (data) => {
+  if (!isPlainObject(data)) return void 0;
+  for (const [key, value] of Object.entries(data)) {
+    if (!UNREAD_KEY.test(key) || !Array.isArray(value) || value.length === 0) continue;
+    const names = value.slice(0, 5).map((item) => (typeof item === "string" ? item : JSON.stringify(item)).slice(0, 80));
+    return `the Head left ${value.length} item(s) in \`${key}\`, so its result is partial: ${names.join(", ")}${value.length > 5 ? ", \u2026" : ""}`;
+  }
+  return void 0;
+};
+var SOURCE_KEY = /^(?:source|url|link|citation)s?(?:_?(?:url|link)s?)?$/i;
+var REDIRECT = /^https?:\/\/(?:vertexaisearch\.cloud\.google\.com\/|(?:www\.)?google\.[a-z.]+\/url\b)/i;
+var BARE_SITE = /^https?:\/\/[^/]+\/?$/i;
+var weakSources = (data) => {
+  const found = [];
+  const collect = (value, isSource) => {
+    if (typeof value === "string") {
+      if (isSource && (REDIRECT.test(value) || BARE_SITE.test(value))) found.push(value);
+    } else if (Array.isArray(value)) for (const item of value) collect(item, isSource);
+    else if (isPlainObject(value)) for (const [key, item] of Object.entries(value)) collect(item, SOURCE_KEY.test(key));
+  };
+  collect(data, false);
+  return found.length > 0 ? `${found.length} source(s) are search redirects or bare home pages, not the page itself: ${[...new Set(found)].slice(0, 3).map((url) => url.slice(0, 80)).join(", ")}` : void 0;
+};
+var SCHEMA_START = "\n\nAnswer format (required):";
+var schemaPart = (task) => {
+  const at = task.lastIndexOf(SCHEMA_START);
+  if (at < 0) return "";
+  const end = task.indexOf("\n```", task.indexOf("```json-schema", at) + 3);
+  return end < 0 ? "" : task.slice(at, end + 4);
+};
+var schemaFixNote = (errors) => `Your last reply did not carry a usable JSON result:
+${errors.slice(0, 10).map((line) => `- ${line}`).join("\n")}
+Reply again with the corrected \`\`\`json block (the whole result, not a patch) and end the run as before. Make no other changes.`;
+var readReply = (schema, text) => {
+  const found = extractJson(text);
+  if ("error" in found) return { errors: [found.error] };
+  const errors = validate(schema, found.value);
+  if (errors.length > 0) return { errors };
+  return { data: found.value };
+};
+
 // hooks/lib/rounds.ts
+var handoffFormat = (task) => {
+  const format = schemaPart(task);
+  return format ? `
+
+Put what you have so far in the JSON too, in exactly this shape; leave what you did not reach empty.${format}` : "";
+};
 var isSuccess = (round) => round.code === 0 && round.subtype === "success";
 async function runRounds(steps) {
   const { task, maxTurns, minutes, outer } = steps;
@@ -1863,7 +2207,7 @@ async function runRounds(steps) {
     const graceStop = new AbortController();
     void Promise.resolve(steps.sleep(HANDOFF_MS, graceStop.signal)).then(() => grace.abort(), () => void 0);
     await steps.onStep?.("writing a handoff");
-    const handoff = await steps.runRound({ prompt: handoffPrompt(ending === "timeout" ? "time" : cap ?? "turn"), maxTurns: HANDOFF_TURNS, resume: sessionId, isHandoff: true }, grace.signal);
+    const handoff = await steps.runRound({ prompt: handoffPrompt(ending === "timeout" ? "time" : cap ?? "turn") + handoffFormat(task), maxTurns: HANDOFF_TURNS, resume: sessionId, isHandoff: true }, grace.signal);
     graceStop.abort();
     rounds++;
     if (handoff.finalText.trim()) {
@@ -2426,7 +2770,7 @@ var AGY_TOOLS = {
 var newAgyState = () => ({ calls: /* @__PURE__ */ new Map(), denied: [], shell: [], files: [], wrote: false, turns: 0, inputTokens: 0, outputTokens: 0, finalText: "", lastTarget: "" });
 var agyInput = (name, parameters = {}) => {
   if (name === "run_command") return { command: String(parameters.CommandLine ?? "") };
-  const path = parameters.TargetFile ?? parameters.AbsolutePath ?? parameters.file_path ?? parameters.path ?? parameters.DirectoryPath ?? parameters.SearchPath ?? parameters.SearchDirectory;
+  const path = parameters.Path ?? parameters.TargetFile ?? parameters.AbsolutePath ?? parameters.file_path ?? parameters.path ?? parameters.DirectoryPath ?? parameters.SearchPath ?? parameters.SearchDirectory;
   return { ...path ? { file_path: String(path) } : {}, ...parameters.Query ? { pattern: String(parameters.Query) } : {} };
 };
 var foldAgyRow = (row, state) => {
@@ -2492,7 +2836,10 @@ var AGY_SHELL_DENY = DANGEROUS_SHELL.map((rule) => {
   const text = rule.replace(/^Shell\((.*)\)$/, "$1").replace(/\*$/, "");
   return `command(regex:(?:.*[;&|(]\\s*)?${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}.*)`;
 });
-var agyTempDeny = (roots, existing) => existing.filter((temp) => !roots.some((root) => isWithin(trimSlash(root), temp)));
+var agyTempDeny = (roots, existing) => {
+  const bare = (path) => trimSlash(path).replace(/^\/private(?=\/(var\/)?tmp(\/|$))/, "");
+  return existing.filter((temp) => !roots.some((root) => isWithin(bare(root), bare(temp))));
+};
 var AGY_TEMP_DIRS = ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"];
 var AGY_RULE_CAP = 4096;
 var agySpellings = (path, roots, caseless) => {
@@ -2509,8 +2856,10 @@ var agySettings = (cwd, head, home = "", envFiles = [], tempDirs = [], caseless 
   const rules = (action, path) => agySpellings(path, roots, caseless).map((spelling) => `${action}(${spelling})`);
   const guarded = head.guarded ?? NO_GUARD;
   return {
+    agentMode: "accept-edits",
+    toolPermission: "proceed-in-sandbox",
     permissions: {
-      allow: [...own.map((root) => `write_file(${root}/)`), ...extra.map((dir) => `read_file(${dir}/)`), ...head.shell ? ["command(*)"] : []],
+      allow: [...own.map((root) => `write_file(${root}/)`), ...extra.map((dir) => `read_file(${dir}/)`)],
       deny: [
         ...own.flatMap((root) => rules("write_file", `${root}/.git/`)),
         ...roots.flatMap((root) => rules("read_file", `${root}/.git/`)),
@@ -2569,6 +2918,16 @@ var agyArgs = (a) => {
 var AGY_WATCHDOG = { firstMs: 3e5, idleMs: 6e5 };
 var agyHungEnding = (round, ending, call = "") => round.signal === "idle" && ending !== "done" ? { ending: "stalled", activity: `stalled: no output for 10 min${call ? ` on ${call}` : ""}` } : { ending };
 var agyShellLine = (commands) => commands.length === 0 ? "" : `shell: ${commands.length} command${commands.length === 1 ? "" : "s"}: ${commands.map((command) => command.replace(/\s+/g, " ").trim().slice(0, 80)).join("; ")}`;
+var AGY_FILES_LISTED = 300;
+async function agyFilesNote($, cwd) {
+  const ran = await $.process.run(["git", "-C", cwd, "ls-files", "--cached", "--others", "--exclude-standard", "--deduplicate"], { timeoutMs: 1e4 }).catch(() => void 0);
+  const files = ran?.exitCode === 0 ? ran.stdout.split("\n").map((line) => line.trim()).filter(Boolean) : [];
+  if (files.length === 0) return "";
+  const more = files.length > AGY_FILES_LISTED ? `
+(and ${files.length - AGY_FILES_LISTED} more)` : "";
+  return `Files in the project, relative to ${cwd}:
+${files.slice(0, AGY_FILES_LISTED).join("\n")}${more}`;
+}
 async function agyUntrackedNote($, cwd) {
   const ran = await $.process.run(["git", "-C", cwd, "ls-files", "--others", "--exclude-standard"], { timeoutMs: 1e4 }).catch(() => void 0);
   if (!ran || ran.exitCode !== 0) return "";
@@ -2579,6 +2938,7 @@ async function agyUntrackedNote($, cwd) {
   return `Untracked files (git sees them; Antigravity's file search may miss them, so open them by path): ${shown.join(", ")}${more}`;
 }
 var failureReason = (state) => state.status && state.status !== "SUCCESS" && state.finalText.length <= 400 ? state.finalText : "";
+var AGY_SPENT = 0.01;
 var agyGroupPool = (name) => /argon/i.test(name) ? "argon" : /claude.*gpt|gpt.*claude/i.test(name) ? "claude" : /^gemini models$/i.test(name) ? "gemini" : name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 var agyLivePool = (buckets, model) => {
   const base = agyBaseOf(model);
@@ -2599,20 +2959,22 @@ var parseAgyUsage = (stdout) => {
     return (row.command.data?.groups ?? []).flatMap((group) => {
       const pool = agyGroupPool(group.name ?? "");
       const names = (group.description?.match(/models within this group:\s*(.*)/i)?.[1] ?? "").split(",").map((name) => name.toLowerCase().replace(/[^a-z0-9]/g, ""));
-      const models = Object.keys(AGY_MODELS).filter((model) => names.includes(model.replace(/[^a-z0-9]/g, "")));
+      const models = Object.keys(AGY_MODELS).map((model) => ({ model, name: model.replace(/[^a-z0-9]/g, "") })).filter(({ name }) => names.includes(name) || names.includes(name.replace(/^gemini4/, "gemini"))).map(({ model }) => model);
       return pool ? (group.buckets ?? []).filter((bucket) => !bucket.disabled).map((bucket) => ({ pool, group: group.name ?? "", models, window: bucket.window ?? "", remaining: Number(bucket.remaining_fraction ?? 1), resetAt: Date.parse(bucket.reset_time ?? "") })) : [];
-    }).filter((bucket) => Number.isFinite(bucket.remaining) && Number.isFinite(bucket.resetAt));
+    }).filter((bucket) => Number.isFinite(bucket.remaining) && (Number.isFinite(bucket.resetAt) || bucket.remaining >= AGY_SPENT));
   }
   return [];
 };
-var AGY_SPENT = 0.01;
 var agyBlockedUntil = (buckets, model) => {
   const base = agyBaseOf(model);
   const listed = buckets.find((bucket) => base && bucket.models?.includes(base));
   const pool = agyLivePool(buckets, model);
   const own = buckets.filter((bucket) => listed ? bucket.group === listed.group : bucket.pool === pool);
   const mine = own.length > 0 || pool !== "argon" ? own : buckets.filter((bucket) => bucket.pool === "gemini");
-  const spent = mine.filter((bucket) => bucket.remaining < AGY_SPENT);
+  return agyPoolBlockedUntil(mine);
+};
+var agyPoolBlockedUntil = (buckets) => {
+  const spent = buckets.filter((bucket) => bucket.remaining < AGY_SPENT);
   return spent.length > 0 ? Math.max(...spent.map((bucket) => bucket.resetAt)) : void 0;
 };
 var AGY_USAGE_KEEP_MS = 12e4;
@@ -2694,12 +3056,17 @@ async function writeAgyHome($, cwd, id, needs, tokenDir) {
   const config = `${dir}/.gemini/antigravity-cli`;
   await $.process.run(["/bin/mkdir", "-p", config]);
   await $.process.run(["/bin/chmod", "700", dir, `${dir}/.gemini`, config]);
-  const token = `${real}/${AGY_TOKEN}`;
   if (tokenDir) await $.process.run(["/bin/cp", "-p", agyTokenOf(tokenDir), `${config}/antigravity-oauth-token`]);
-  else if (await $.fs.exists(token).catch(() => false)) await $.process.run(["/bin/cp", "-p", token, `${config}/antigravity-oauth-token`]);
-  else if (await platformOf($) === "darwin") {
-    await $.process.run(["/bin/mkdir", "-p", `${dir}/Library`]);
-    await $.process.run(["/bin/ln", "-s", `${real}/Library/Keychains`, `${dir}/Library/Keychains`]);
+  else {
+    const has = (path) => $.fs.exists(`${real}/${path}`).catch(() => false);
+    const isUnified = await has(AGY_UNIFIED_MARKER);
+    const hasToken = await has(AGY_TOKEN);
+    if (isUnified) await $.process.run(["/bin/cp", "-p", `${real}/${AGY_UNIFIED_MARKER}`, `${dir}/${AGY_UNIFIED_MARKER}`]);
+    if (hasToken) await $.process.run(["/bin/cp", "-p", `${real}/${AGY_TOKEN}`, `${config}/antigravity-oauth-token`]);
+    if ((isUnified || !hasToken) && await platformOf($) === "darwin") {
+      await $.process.run(["/bin/mkdir", "-p", `${dir}/Library`]);
+      await $.process.run(["/bin/ln", "-s", `${real}/Library/Keychains`, `${dir}/Library/Keychains`]);
+    }
   }
   await writeAgySettings($, dir, cwd, needs);
   return dir;
@@ -2744,8 +3111,8 @@ async function runAgyRounds($, head, home, outer, id) {
   const retired = agyBaseOf(head.model) !== void 0 && agyBaseOf(head.model) !== model ? [`${agyBaseOf(head.model)} has left Antigravity, so the Head ran ${model}.`] : [];
   const addDirs = union(head.addDirs, head.writeDirs);
   const effortNow = async () => headEffort(effortModeOf(await readMode($)), head.effort);
-  const untracked = await agyUntrackedNote($, cwd);
-  const task = [!head.shell ? "You have no shell. List folders with list_dir and search with find_by_name, grep_search or codebase_search; open files with view_file." : "", untracked, brief].filter(Boolean).join("\n\n");
+  const listing = head.shell ? await agyUntrackedNote($, cwd) : await agyFilesNote($, cwd);
+  const task = [!head.shell ? "You have no shell (run_command and run_workflow are refused, and a refused call can end your turn). Open files by path with your file tools." : "", listing, brief].filter(Boolean).join("\n\n");
   const startedAt = await $.clock.now();
   await snapshotChangedFiles($, id, [cwd, ...head.writeDirs]);
   const state = newAgyState();
@@ -2871,11 +3238,6 @@ async function buddySignedIn($, dir) {
   if (entries.some((entry) => entry.name === ".credentials.json")) return true;
   return entries.some((entry) => entry.name !== ".keep") ? void 0 : false;
 }
-async function agySignedIn($, home, dir) {
-  const path = dir ? agyTokenOf(dir) : `${home}/${AGY_TOKEN}`;
-  if (await $.fs.exists(path).catch(() => false)) return true;
-  return dir ? false : void 0;
-}
 async function opencodeSignedIn($, dir) {
   if (!dir) return void 0;
   const argv = [...await commandOf($, "opencode"), "auth", "list", "--standalone", "--format", "json"];
@@ -2949,6 +3311,8 @@ var SIGNED_OUT_WORDING = [
   /\bunauthori[sz]ed\b/i,
   /\b401\b/,
   /please (?:log ?in|sign in)/i,
+  /not authenticated/i,
+  /\brun\b[^\n]{0,20}\blogin\b/i,
   /login required/i,
   /invalid (?:api[\s_-]?key|token|credentials?)/i,
   /(?:token|session|credentials?) (?:has )?expired/i
@@ -2961,6 +3325,7 @@ var MODEL_GONE_WORDING = [
   /(?:no|unsupported) such model/i
 ];
 var isModelUnavailable = (text) => !!text && !isQuotaFailure(text) && MODEL_GONE_WORDING.some((pattern) => pattern.test(text));
+var isConnectionLost = (text) => !!text && /stream disconnected|websocket closed by server|Reconnecting\.{3} (\d+)\/\1\b/i.test(text);
 var UNIT_MS = { d: 864e5, h: 36e5, m: 6e4, s: 1e3 };
 var unitOf = (word) => /^(ms|millis)/i.test(word) ? 1 : UNIT_MS[word.toLowerCase()[0] ?? "s"] ?? 1e3;
 var DURATION = /(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|milliseconds?|ms|minutes?|mins?|m|seconds?|secs?|s)\b/gi;
@@ -3104,11 +3469,22 @@ async function recordUnavailable($, engine, model, reason) {
   await $.store.set(UNAVAILABLE_KEY, { ...kept, [`${engine}:${model}`]: { engine, model, until: now + UNAVAILABLE_COOLDOWN_MS, reason: reason.trim().slice(0, 120) } });
 }
 var AGY_POOL_MODEL = Object.fromEntries(Object.entries(AGY_MODELS).map(([model, spec]) => [spec.pool, model]));
+async function clearDisprovedLimits($, id, buckets) {
+  const now = await $.clock.now();
+  const isFree = (pool) => {
+    const mine = buckets.filter((bucket) => bucket.pool === pool);
+    return mine.length > 0 && agyPoolBlockedUntil(mine) === void 0;
+  };
+  const cooldowns = await readCooldowns($);
+  const kept = Object.entries(cooldowns).filter(([key, until]) => !(key.startsWith(`${id}#`) && until - now > COOLDOWN_DEFAULT_MS && isFree(key.slice(id.length + 1))));
+  if (kept.length < Object.keys(cooldowns).length) await $.store.set(COOLDOWNS_KEY, Object.fromEntries(kept));
+}
 async function refreshLimits($, engines) {
   if (!engines.includes("agy")) return;
   try {
     for (const account of await accountsOf($, "agy")) {
       const buckets = await readAgyUsage($, account.dir);
+      await clearDisprovedLimits($, accountId(account), buckets);
       for (const pool of new Set(buckets.map((bucket) => bucket.pool))) {
         const model = AGY_POOL_MODEL[pool];
         const until = model ? agyBlockedUntil(buckets, model) : void 0;
@@ -3204,7 +3580,7 @@ ${switchNote(edited.map((file) => relativeTo(steps.cwd, file)))}` : "";
     }
     if (!isQuotaFailure(last.failure)) {
       trail.push({ id: name });
-      return withTrail(last, void 0, isModelUnavailable(last.failure) ? "unavailable" : void 0);
+      return withTrail(last, void 0, isModelUnavailable(last.failure) || isConnectionLost(last.failure) ? "unavailable" : void 0);
     }
     const until = cooldownFrom(last.failure ?? "", await steps.now());
     await steps.cooled(cooldownKey(name, steps.pool), until);
@@ -3257,6 +3633,7 @@ async function coolingLines($, engines) {
       if (!key.startsWith(`${engine}/`) || until > now || now - until < LAPSED_GRACE_MS || now - until > LAPSED_NOTICE_MS) continue;
       if (isCleared(engine, key, until)) continue;
       const { pool } = splitCooldownKey(key);
+      if (engine === "agy" && pool === void 0) continue;
       lines.push(`${engine}${pool ? ` ${poolLabel(pool)}` : ""}: was at its limit until ${untilText(until, now)} (not confirmed free since)`);
     }
   }
@@ -3612,7 +3989,8 @@ var CODEX_TOOLS = { command_execution: "shell_command", file_change: "edit_file"
 var CODEX_DENIAL = /\b(?:declined|rejected|denied)\b/i;
 var CODEX_SANDBOX = /permission denied|read-only file system|operation not permitted|EACCES|EROFS/i;
 var SANDBOX_TOOL = "sandbox";
-var newCodexState = () => ({ calls: /* @__PURE__ */ new Map(), files: /* @__PURE__ */ new Set(), denied: [], turns: 0, inputTokens: 0, outputTokens: 0, finalText: "", isCompleted: false });
+var newCodexState = () => ({ calls: /* @__PURE__ */ new Map(), files: /* @__PURE__ */ new Set(), denied: [], turns: 0, inputTokens: 0, cachedTokens: 0, outputTokens: 0, finalText: "", isCompleted: false });
+var RECONNECT_MS = 15e3;
 var codexTouched = (cwd, touched, state) => union(touched, [...state.files].map((file) => relativeTo(cwd, file)));
 var codexToolOf = (item) => item.type === "mcp_tool_call" ? `${item.server ?? "mcp"}.${item.tool ?? "tool"}` : CODEX_TOOLS[item.type ?? ""] ?? item.type;
 var foldCodexRow = (row, state) => {
@@ -3621,6 +3999,7 @@ var foldCodexRow = (row, state) => {
   else if (row.type === "turn.completed") {
     state.isCompleted = true;
     state.inputTokens += row.usage?.input_tokens ?? 0;
+    state.cachedTokens += row.usage?.cached_input_tokens ?? 0;
     state.outputTokens += row.usage?.output_tokens ?? 0;
   } else if (row.type === "turn.failed") {
     state.failure = row.error?.message ?? row.message ?? "Codex reported an error";
@@ -3661,14 +4040,14 @@ var foldCodexRow = (row, state) => {
 };
 var codexEffort = (effort) => effort === "ultra" ? "max" : ["low", "medium", "high", "xhigh", "max"].includes(effort) ? effort : "low";
 var tomlString = (value) => JSON.stringify(value);
-var codexFilesystem = (cwd, head, home = "", homeRead = [], tempDir = "", extraRead = []) => {
+var codexFilesystem = (cwd, head, home = "", homeRead = [], tempDir = "", extraRead = [], envFiles) => {
   const homeDir = home ? trimSlash(home) : "";
   const isSecret = (dir) => {
     const rel = homeDir ? homeRelative(dir, homeDir) : void 0;
     return rel !== void 0 && isSecretPath(rel);
   };
   const writable = [cwd, ...head.writeDirs ?? []].map(trimSlash).filter((dir) => dir === trimSlash(cwd) || !isSecret(dir));
-  const readable = head.addDirs.map(trimSlash).filter((dir) => !isSecret(dir) && !writable.some((root) => isWithin(dir, root)));
+  const readable = head.addDirs.map(trimSlash).filter((dir) => (!isSecret(dir) || isHydraReadPath(homeRelative(dir, homeDir) ?? "")) && !writable.some((root) => isWithin(dir, root)));
   const readOnly = extraRead.map(trimSlash).filter((dir) => dir !== "" && !isSecret(dir) && !writable.some((root) => isWithin(dir, root)));
   const roots = union(union(writable, readable), readOnly);
   const isHomeClosed = homeDir !== "" && !writable.some((dir) => isWithin(homeDir, dir));
@@ -3679,7 +4058,7 @@ var codexFilesystem = (cwd, head, home = "", homeRead = [], tempDir = "", extraR
     ...readOnly.map((dir) => [dir, "read"]),
     ...writable.map((dir) => [dir, "write"]),
     ...tempDir ? [[trimSlash(tempDir), "write"]] : [],
-    ...roots.flatMap((dir) => [[`${dir}/**/.env`, "none"], [`${dir}/**/.env.*`, "none"]]),
+    ...envFiles ? [...roots.flatMap((dir) => [`${dir}/.env`, `${dir}/.env.local`]), ...envFiles.filter((file) => roots.some((root) => isWithin(file, root)))].map((file) => [file, "none"]) : roots.flatMap((dir) => [[`${dir}/**/.env`, "none"], [`${dir}/**/.env.*`, "none"]]),
     // Codex takes only `none` on a glob, so each `.hydraignore` is made read-only by its exact path.
     ...(head.guarded?.ignoreFiles ?? []).filter((file) => writable.some((root) => isWithin(file, root))).map((file) => [file, "read"]),
     ...(head.guarded?.paths ?? []).filter((path) => roots.some((root) => isWithin(path, root))).map((path) => [path, "none"]),
@@ -3691,8 +4070,17 @@ var codexFilesystem = (cwd, head, home = "", homeRead = [], tempDir = "", extraR
     const held = profile.get(path);
     if (held === void 0 || rank[access] > rank[held]) profile.set(path, access);
   }
-  return `{${[...profile].map(([path, access]) => `${tomlString(path)}=${tomlString(access)}`).join(",")},glob_scan_max_depth=6}`;
+  return `{${[...profile].map(([path, access]) => `${tomlString(path)}=${tomlString(access)}`).join(",")}${envFiles ? "" : ",glob_scan_max_depth=6"}}`;
 };
+var ENV_TEMPLATES = ["example", "sample", "template", "dist"].flatMap((name) => ["!", "-iname", `.env.${name}`]);
+var MAX_ENV_FILES = 200;
+async function codexEnvFiles($, roots) {
+  if (await platformOf($) !== "darwin") return void 0;
+  const ran = await $.process.run(["/usr/bin/find", ...roots, "(", "-name", ".git", "-o", "-name", "node_modules", ")", "-prune", "-o", "(", "-iname", ".env", "-o", "-iname", ".env.*", ")", ...ENV_TEMPLATES, "!", "-type", "d", "-print"], { timeoutMs: 3e4 }).catch(() => void 0);
+  if (ran?.exitCode !== 0) return void 0;
+  const files = ran.stdout.split("\n").filter(Boolean);
+  return files.length > MAX_ENV_FILES ? void 0 : files;
+}
 var codexArgs = (a) => {
   const args = [
     "codex",
@@ -3713,7 +4101,7 @@ var codexArgs = (a) => {
   if (a.effort) args.push("-c", `model_reasoning_effort=${tomlString(codexEffort(a.effort))}`);
   if (a.baseUrl) args.push("-c", `openai_base_url=${tomlString(a.baseUrl)}`);
   args.push("--", ...a.resume ? [a.resume] : [], `${a.prompt}
-Skills you cannot read are unavailable here; never block on one unless the task names it.`);
+Edit files with apply_patch. Skills you cannot read are unavailable here; never block on one unless the task names it.`);
   return args;
 };
 async function runRoundCodex($, argv, signal, onEvent) {
@@ -3831,7 +4219,8 @@ async function runCodexHead($, head, outer, id) {
   const repoDirs = await gitReadDirs($, realCwd, realHome);
   const worktreeDirs = await worktreeGitDirs($, realCwd);
   const tempDir = await makeCodexTemp($, id);
-  const filesystem = codexFilesystem(realCwd, { addDirs: union(await realPaths2($, head.addDirs), repoDirs), writeDirs, shell: true, guarded: head.guarded }, realHome, homeRead, tempDir, worktreeDirs);
+  const addDirs = union(await realPaths2($, head.addDirs), repoDirs);
+  const filesystem = async () => codexFilesystem(realCwd, { addDirs, writeDirs, shell: true, guarded: head.guarded }, realHome, homeRead, tempDir, worktreeDirs, await codexEnvFiles($, union([realCwd, ...writeDirs], union(addDirs, worktreeDirs))));
   const baseUrl = codexBaseUrl(await $.fs.read(`${head.env?.CODEX_HOME ?? `${realHome}/.codex`}/config.toml`).catch(() => ""));
   try {
     return await runCodexRounds($, head, filesystem, baseUrl, tempDir, outer, id);
@@ -3857,11 +4246,17 @@ async function runCodexRounds($, head, filesystem, baseUrl, tempDir, outer, id) 
   const roundOn = async (round2, signal) => {
     const effort = await effortNow();
     await setRun($, id, { effort });
-    const ran = await runRoundCodex($, { ...round2, model, effort, cwd, addDirs: head.addDirs, filesystem, baseUrl, state, env: codexEnv(tempDir, head.env) }, signal, onEvent);
+    const ran = await runRoundCodex($, { ...round2, model, effort, cwd, addDirs: head.addDirs, filesystem: await filesystem(), baseUrl, state, env: codexEnv(tempDir, head.env) }, signal, onEvent);
     return { ...ran, effort };
   };
   const runRound2 = async (round2, signal) => {
-    const ran = await roundOn(round2, signal);
+    let ran = await roundOn(round2, signal);
+    if (isConnectionLost(ran.errors) && !state.isCompleted && state.threadId && !signal.aborted) {
+      await setRun($, id, { activity: "connection lost: continuing the session" });
+      await $.clock.sleep(RECONNECT_MS, { signal }).catch(() => void 0);
+      state.lastError = void 0;
+      if (!signal.aborted) ran = await roundOn({ ...round2, resume: state.threadId, prompt: round2.isHandoff ? round2.prompt : continuePrompt([]) }, signal);
+    }
     if (model === CODEX_PLAN_MODEL || !CODEX_PLAN_REFUSAL.test(ran.errors ?? "")) return ran;
     refusedOnPlan.add(model);
     warnings.push(planWarning(model));
@@ -3925,6 +4320,7 @@ async function runCodexRounds($, head, filesystem, baseUrl, tempDir, outer, id) 
     writeDirs: head.writeDirs,
     engine: "codex",
     tokens,
+    cachedTokens: state.cachedTokens,
     warnings,
     startedAt,
     endedAt,
@@ -4386,6 +4782,7 @@ async function runLockedHead($, head, outer, id) {
     id,
     model,
     effort: round.effort,
+    askedEffort: await effortNow(),
     cwd,
     sessionId,
     finished: isDone,
@@ -4419,7 +4816,7 @@ var RUN_HISTORY = 120;
 var MAX_MARKS = 12;
 var turnsOn = (engine, given) => Number(given ?? (engine === "codex" || engine === "agy" ? 200 : 100));
 var firstTasks = /* @__PURE__ */ new Map();
-var withHeadName = (task, id) => `Your Head name in this run is "${id}".
+var withHeadName = (task, id, cwd) => `Your Head name in this run is "${id}".${cwd ? ` Your project folder is ${cwd}: work there, and nowhere the task does not name.` : ""}
 
 ${task.replace(/\{name\}|<your-head-name>/g, id)}`;
 var sessionOf = (value) => {
@@ -4428,7 +4825,7 @@ var sessionOf = (value) => {
 };
 async function runHead($, input, headModel, signal, id, engine = DEFAULT_ENGINE, routing) {
   const task = String(input.task ?? "").trim();
-  const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : await $.session.root();
+  const cwd = typeof input.cwd === "string" && input.cwd ? input.cwd : await projectRoot($);
   const requested = typeof input.model === "string" && input.model ? input.model : headModel;
   const model = engine === "agy" ? agyBaseOf(requested) ?? agyBaseOf(headModel) ?? AGY_MODEL : modelFor(engine, requested);
   const maxTurns = turnsOn(engine, input.maxTurns);
@@ -4463,12 +4860,21 @@ async function runHead($, input, headModel, signal, id, engine = DEFAULT_ENGINE,
     const checked = {};
     const ran = await runHeadInside($, { task, cwd, model, maxTurns, addDirs, writeDirs, shell, minutes, effort, engine, check, checkMinutes, files: strings(input.files), turnsGiven: input.maxTurns, resume, since: resume ? startedAt : void 0 }, signal, id, routing, checked);
     const times = await changedFileTimes($, startedAt, dirs);
-    const entry = (await readRuns($)).find((run) => run.id === id);
+    const absolute = (file) => canonical(file.startsWith("/") || isWindowsPath(file) ? file : `${cwd}/${file}`);
+    for (const path of expected.map(absolute)) {
+      if (times[path] !== void 0) continue;
+      const stat2 = await $.fs.stat(path).catch(() => void 0);
+      if (stat2?.kind === "file" && stat2.mtimeMs >= startedAt) times[path] = stat2.mtimeMs;
+    }
+    const runs2 = await readRuns($);
+    const span = { id, cwd, startedAt, endedAt: await $.clock.now() };
+    const entry = runs2.find((run) => run.id === id);
     const touched = entry?.touched ?? [];
     const timeFiles = Object.keys(times);
     const checkFiles = Object.keys(checked);
     const files = ran.files ?? [];
-    const absolute = (file) => canonical(file.startsWith("/") || isWindowsPath(file) ? file : `${cwd}/${file}`);
+    const says = ran.isDone ? incompleteLine(ran.fullText ?? "") : void 0;
+    const claimed = await reportPaths($, claimedFiles(runs2, span));
     const paths = await reportPaths($, [cwd, ...writeDirs, ...touched.map(absolute), ...timeFiles.map(absolute), ...checkFiles.map(absolute), ...files.map(absolute)]);
     const realCwd = paths.shift() ?? cwd;
     const realDirs = paths.splice(0, writeDirs.length);
@@ -4477,14 +4883,16 @@ async function runHead($, input, headModel, signal, id, engine = DEFAULT_ENGINE,
     const realChecked = paths.splice(0, checkFiles.length);
     const relativeTimes = Object.fromEntries(realTimes.map((file, index) => [relativeTo(realCwd, file), times[timeFiles[index]]]));
     const relativeChecked = Object.fromEntries(realChecked.map((file, index) => [relativeTo(realCwd, file), checked[checkFiles[index]]]));
-    const attributed = attributeFiles(realCwd, realTouched, [...realTimes, ...paths], relativeTimes, relativeChecked);
+    const attributed = attributeFiles(realCwd, realTouched, [...realTimes, ...paths], relativeTimes, relativeChecked, expected, claimed);
+    attributed.edits = await landedEdits($, cwd, attributed.edits, before);
     const stats = priorEditStats(cwd, await diffStat($, cwd, attributed.edits), before);
     await setRun($, id, { files: attributed.edits, touched: attributed.edits, stats });
-    const report = withOutsideFiles(ran.text, realCwd, editedCount(ran.text) ? paths : [], realDirs);
-    const result = { ...ran, files: attributed.edits, text: withOtherWrites(withEdits(report, realCwd, attributed.edits, stats), attributed.check, attributed.folder) };
-    const beside = expected.length > 0 ? overlappingHeads(await readRuns($), { id, cwd, startedAt, endedAt: await $.clock.now() }) : [];
-    const scope = result.isDone || (result.files?.length ?? 0) > 0 ? scopeLines(cwd, expected, result.files ?? [], beside) : [];
-    return scope.length > 0 ? { ...result, text: withSummary(result.text, scope) } : result;
+    const report = withOutsideFiles(ran.text, realCwd, editedCount(ran.text) ? await realWrites($, paths) : [], realDirs);
+    const result = { ...ran, files: attributed.edits, text: withOwnOverwrites(withOtherWrites(withEdits(report, realCwd, attributed.edits, stats), attributed.check, attributed.folder), attributed.edits) };
+    const beside = expected.length > 0 ? overlappingHeads(runs2, span) : [];
+    const scope = result.isDone || (result.files?.length ?? 0) > 0 ? scopeLines(cwd, expected, result.files ?? [], beside, attributed.shared) : [];
+    const lines = [...scope, ...says ? [says] : []];
+    return lines.length > 0 ? { ...result, text: withSummary(result.text, lines) } : result;
   } catch (error) {
     await setRun($, id, { state: "failed", endedAt: await $.clock.now().catch(() => Date.now()), activity: String(error) }).catch(() => void 0);
     await refreshStatus($).catch(() => void 0);
@@ -4493,6 +4901,18 @@ async function runHead($, input, headModel, signal, id, engine = DEFAULT_ENGINE,
     forgetChangedFiles(id);
     gate.leave();
   }
+}
+async function landedEdits($, cwd, files, before) {
+  const pathOf2 = (file) => file.startsWith("/") || isWindowsPath(file) ? file : `${cwd.replace(/\/$/, "")}/${file}`;
+  const there = await Promise.all(files.map((file) => $.fs.exists(pathOf2(file)).catch(() => true)));
+  const gone = files.filter((_, index) => !there[index]);
+  if (gone.length === 0) return [...files];
+  const deleted = await diffStat($, cwd, gone);
+  return files.filter((file) => !gone.includes(file) || deleted[file] !== void 0 || before[pathOf2(file)] !== void 0);
+}
+async function realWrites($, paths) {
+  const there = await Promise.all(paths.map((path) => $.fs.exists(path.slice(0, Math.max(1, path.lastIndexOf("/")))).catch(() => true)));
+  return paths.filter((_, index) => there[index]);
 }
 async function runHeadInside($, head, outer, id, routing, checked = {}) {
   const { task, cwd, model, maxTurns, addDirs, writeDirs, shell, minutes, effort, engine, check, checkMinutes, turnsGiven, resume, since } = head;
@@ -4513,7 +4933,7 @@ async function runHeadInside($, head, outer, id, routing, checked = {}) {
     await refreshStatus($);
     return notStarted(id, model, cwd, guarded.refusal, engine);
   }
-  const named = withHeadName(task, id);
+  const named = withHeadName(task, id, cwd);
   const spec = { task: check ? named + checkNote(check) : named, originalTask: task, files: head.files, cwd, model, maxTurns, addDirs, writeDirs, shell, minutes, effort, engine, guarded, resume, since };
   const run = async (head2) => {
     if (!head2.resume) {
@@ -4524,10 +4944,10 @@ async function runHeadInside($, head, outer, id, routing, checked = {}) {
     const resumed = await runResumed($, head2, head2.resume, outer, id);
     const original = firstTasks.get(head2.resume.id);
     if (resumed.isDone || !resumed.engineBound || !routing?.fallback || !original || outer.aborted) return resumed;
-    const moved = await runRoutes($, { ...head2, resume: void 0, task: `${withHeadName(original, id)}
+    const moved = await runRoutes($, { ...head2, resume: void 0, task: `${withHeadName(original, id, cwd)}
 
 Follow-up from the Lead, after your earlier session on ${ENGINE_LABEL[head2.resume.engine]} stopped ${BOUND_WHY[resumed.engineBound]}:
-${head2.task.replace(/^Your Head name in this run is "[^"]*"\.\n\n/, "")}` }, turnsGiven, routing, outer, id);
+${head2.task.replace(/^Your Head name in this run is "[^"]*"\.[^\n]*\n\n/, "")}` }, turnsGiven, routing, outer, id);
     return { ...moved, text: `fallback: resumed ${head2.resume.engine} ${head2.resume.model} session (${BOUND_TEXT[resumed.engineBound]}) \u2192 a fresh run with the first task
 ${moved.text}` };
   };
@@ -4535,6 +4955,11 @@ ${moved.text}` };
   const result = check ? await runChecked($, spec, check, checkMinutes, run, outer, id, checked) : await run(spec);
   const changed = ignoreChanges(before, await snapshotIgnoreFiles($, guarded.ignoreFiles));
   return changed.length > 0 ? { ...result, text: withSummary(result.text, [ignoreChangedLine(changed)]) } : result;
+}
+var WAIT_FOR_OTHERS_MS = 20 * 6e4;
+async function spanOf($, id, cwd) {
+  const now = await $.clock.now();
+  return { id, cwd, startedAt: (await readRuns($)).find((run) => run.id === id)?.startedAt ?? now, endedAt: now };
 }
 async function runChecked($, spec, check, checkMinutes, run, outer, id, checked) {
   let spent;
@@ -4579,6 +5004,23 @@ async function runChecked($, spec, check, checkMinutes, run, outer, id, checked)
         const after = await changedFileTimes($, 0, dirs);
         for (const [file, time] of Object.entries(after)) if (before[file] !== time) checked[file] = time;
       }
+    },
+    written: async () => (await readRuns($)).find((entry) => entry.id === id)?.touched ?? [],
+    othersFiles: async (output) => {
+      const own = expectedFiles(spec.cwd, spec.files ?? []);
+      const claims2 = claimedFiles(await readRuns($), await spanOf($, id, spec.cwd)).map((file) => relativeTo(spec.cwd, file));
+      return [...new Set(claims2)].filter((file) => !own.includes(file) && namesFile(output, file));
+    },
+    waitForOthers: async () => {
+      const from = await $.clock.now();
+      for (let shown = false; !outer.aborted && await $.clock.now() - from < WAIT_FOR_OTHERS_MS; shown = true) {
+        const beside = overlappingHeads(await readRuns($), await spanOf($, id, spec.cwd));
+        const editing = (await readRuns($)).filter((run2) => beside.includes(run2.id) && run2.state === "running" && run2.check?.state !== "running");
+        if (editing.length === 0) break;
+        if (!shown) await setRun($, id, { activity: `check failed outside its files: waiting for ${editing.map((run2) => run2.id).join(", ")}`.slice(0, 80) });
+        await $.clock.sleep(5e3, { signal: outer }).catch(() => void 0);
+      }
+      return await $.clock.now() - from;
     },
     now: () => $.clock.now(),
     isAborted: () => outer.aborted,
@@ -4651,14 +5093,20 @@ async function runRoutes($, head, turnsGiven, routing, outer, id) {
   let spent;
   const tokensNow = async () => (await readRuns($)).find((run) => run.id === id)?.tokens;
   let current = head;
-  let result = await runOnAccounts($, current, outer, id);
+  const [realCwd, realHome] = await realPaths2($, [head.cwd, await homeOf($)]);
+  const isClosedTo = (engine) => closedProject(engine, realCwd ?? head.cwd, realHome ?? "");
+  const start = async () => {
+    const reason = isClosedTo(current.engine);
+    return reason ? { ...notStarted(id, current.model, head.cwd, reason, current.engine, "unavailable"), failure: reason } : runOnAccounts($, current, outer, id);
+  };
+  let result = await start();
   let ending = "";
   while (!result.isDone && !outer.aborted && result.engineBound && routing?.fallback) {
     for (const file of result.files ?? []) if (!edited.includes(file)) edited.push(file);
     const why = result.engineBound === "unavailable" ? unavailableWhy(result.failure) : "";
-    if (result.engineBound === "unavailable") await recordUnavailable($, current.engine, current.model, why || "no reason given").catch(() => void 0);
+    if (result.engineBound === "unavailable" && !isClosedTo(current.engine)) await recordUnavailable($, current.engine, current.model, why || "no reason given").catch(() => void 0);
     trail.push(`${routeText(current)} (${BOUND_TEXT[result.engineBound]}${why ? `: ${why}` : ""})`);
-    const next = tried.size < MAX_ROUTES ? await nextRoute($, head, current, result.engineBound, routing, tried) : void 0;
+    const next = tried.size < MAX_ROUTES ? await nextRoute($, head, current, result.engineBound, routing, tried, isClosedTo) : void 0;
     if (!next) {
       ending = tried.size < MAX_ROUTES ? "no other engine or model is free" : `stopped after ${MAX_ROUTES} routes`;
       break;
@@ -4672,7 +5120,7 @@ ${switchNote(edited.map((file) => relativeTo(head.cwd, file)), where, BOUND_WHY[
     const minutes = Math.max(1, head.minutes - Math.floor((await $.clock.now() - startedAt) / 6e4));
     await setRun($, id, { engine: next.engine, model: next.model, account: void 0, state: "running", endedAt: void 0, activity: `moved to ${routeText(next)}` });
     current = { ...head, ...next, maxTurns: turnsOn(next.engine, turnsGiven), task: head.task + note, minutes };
-    result = await runOnAccounts($, current, outer, id);
+    result = await start();
   }
   if (spent) await setRun($, id, { tokens: addTokens(spent, await tokensNow()) });
   const all = [...edited, ...(result.files ?? []).filter((file) => !edited.includes(file))];
@@ -4685,17 +5133,24 @@ ${switchNote(edited.map((file) => relativeTo(head.cwd, file)), where, BOUND_WHY[
 ${result.text}` };
 }
 var lostSearch = (asked, ran) => asked.engine === "agy" && ran.engine !== "agy" && /\b(?:web research|web search|research(?:ing)? (?:the )?web|search(?:ing)? (?:the )?web|https?:\/\/\S+)\b/i.test(asked.task ?? "");
-var fallbackRoutes = (first, current, bound, routing) => {
+var closedProject = (engine, cwd, home) => {
+  const rel = homeRelative(cwd, home);
+  if (engine === "codex" || rel === void 0 || !isSecretPath(rel)) return void 0;
+  return `${cwd} is inside a folder that holds sign-ins, which ${ENGINE_LABEL[engine]} Heads cannot read. Codex can work there, or move the project.`;
+};
+var fallbackRoutes = (first, current, bound, routing, isReading = false) => {
   const routes = [];
   if (bound !== "signed out") for (const model of modelAlternates(current.engine, current.model)) routes.push({ engine: current.engine, model: modelOn(current.engine, model, routing.headModel, routing.configured) });
   for (const engine of FALLBACK_ORDER[first]) {
     if (engine === current.engine || routing.pool && !routing.pool.includes(engine)) continue;
     routes.push({ engine, model: modelOn(engine, routing.model, routing.headModel, routing.configured) });
   }
+  if (isReading) return [...routes.filter((route) => route.engine !== "commandcode"), ...routes.filter((route) => route.engine === "commandcode")];
   return routes;
 };
-async function nextRoute($, head, current, bound, routing, tried) {
-  const candidates = fallbackRoutes(head.engine, current, bound, routing);
+async function nextRoute($, head, current, bound, routing, tried, isClosedTo) {
+  const candidates = fallbackRoutes(head.engine, current, bound, routing, !head.files?.length && schemaPart(head.task) !== "").filter((route) => !isClosedTo(route.engine));
+  await refreshLimits($, candidates.map((route) => route.engine));
   const now = await $.clock.now();
   const cooldowns = await readCooldowns($);
   const onEngine = [...tried].filter((key) => key.startsWith(`${current.engine}:`)).length;
@@ -4752,6 +5207,7 @@ async function livePoolOf($, engine, model, accounts) {
   return agyLivePool(await readAgyUsage($, accounts[0]?.dir).catch(() => []), model);
 }
 async function pickWithQuota($, engine, model, accounts, tried, pool) {
+  if (engine === "agy") for (const account of accounts) await clearDisprovedLimits($, accountId(account), await readAgyUsage($, account.dir));
   for (let left = accounts.length; ; left--) {
     const picked = await pickUsable($, engine, accounts, tried, pool);
     if (engine !== "agy" || !picked.account || left <= 0) return picked;
@@ -4760,195 +5216,6 @@ async function pickWithQuota($, engine, model, accounts, tried, pool) {
     await recordCooldown($, cooldownKey(accountId(picked.account), pool), until);
   }
 }
-
-// hooks/lib/schema.ts
-var isPlainObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-var actualType = (value) => {
-  if (value === null) return "null";
-  if (Array.isArray(value)) return "array";
-  return typeof value;
-};
-var matchesType = (type, value) => {
-  if (type === "object") return isPlainObject(value);
-  if (type === "array") return Array.isArray(value);
-  if (type === "string") return typeof value === "string";
-  if (type === "number") return typeof value === "number" && Number.isFinite(value);
-  if (type === "integer") return typeof value === "number" && Number.isInteger(value);
-  if (type === "boolean") return typeof value === "boolean";
-  if (type === "null") return value === null;
-  return false;
-};
-var walk = (schema, value, path, errors) => {
-  if (errors.length >= 20) return;
-  const types = schema.type === void 0 ? void 0 : Array.isArray(schema.type) ? schema.type : [schema.type];
-  if (types !== void 0 && !types.some((type) => matchesType(type, value))) {
-    errors.push(`${path}: expected ${types.join(" or ")}, got ${actualType(value)}`);
-    return;
-  }
-  if (schema.enum !== void 0 && !schema.enum.some((entry) => entry === value)) {
-    errors.push(`${path}: must be one of ${JSON.stringify(schema.enum)}`);
-    if (errors.length >= 20) return;
-  }
-  if (isPlainObject(value)) {
-    for (const name of schema.required ?? []) {
-      if (!Object.prototype.hasOwnProperty.call(value, name) || value[name] === void 0) {
-        errors.push(`${path}.${name}: missing`);
-        if (errors.length >= 20) return;
-      }
-    }
-    const properties = schema.properties ?? {};
-    for (const key of Object.keys(properties)) {
-      if (!Object.prototype.hasOwnProperty.call(value, key) || value[key] === void 0) continue;
-      const child = properties[key];
-      if (child === void 0) continue;
-      walk(child, value[key], `${path}.${key}`, errors);
-      if (errors.length >= 20) return;
-    }
-    if (schema.additionalProperties === false) {
-      for (const key of Object.keys(value)) {
-        if (Object.prototype.hasOwnProperty.call(properties, key)) continue;
-        errors.push(`${path}.${key}: not allowed`);
-        if (errors.length >= 20) return;
-      }
-    }
-  }
-  if (Array.isArray(value)) {
-    if (schema.minItems !== void 0 && value.length < schema.minItems) {
-      errors.push(`${path}: needs at least ${schema.minItems} item(s)`);
-      if (errors.length >= 20) return;
-    }
-    if (schema.maxItems !== void 0 && value.length > schema.maxItems) {
-      errors.push(`${path}: takes at most ${schema.maxItems} item(s)`);
-      if (errors.length >= 20) return;
-    }
-    const itemSchema = schema.items;
-    if (itemSchema !== void 0) {
-      for (let index = 0; index < value.length; index += 1) {
-        walk(itemSchema, value[index], `${path}[${index}]`, errors);
-        if (errors.length >= 20) return;
-      }
-    }
-  }
-};
-var fencedBlocks = (text) => {
-  const blocks = [];
-  let lang;
-  let body = [];
-  for (const raw of text.split("\n")) {
-    const line = raw.trimStart();
-    if (!line.startsWith("```")) {
-      if (lang !== void 0) body.push(raw);
-      continue;
-    }
-    if (lang === void 0) {
-      lang = line.slice(3);
-      body = [];
-    } else {
-      blocks.push({ lang, body: body.join("\n") });
-      lang = void 0;
-      body = [];
-    }
-  }
-  return blocks;
-};
-var matchBrace = (text, start) => {
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let index = start; index < text.length; index += 1) {
-    const char = text[index];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') inString = false;
-      continue;
-    }
-    if (char === '"') inString = true;
-    else if (char === "{") depth += 1;
-    else if (char === "}") {
-      depth -= 1;
-      if (depth === 0) return index;
-    }
-  }
-  return -1;
-};
-var parseBlock = (body) => {
-  try {
-    return { value: JSON.parse(body.trim()) };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return { error: `the JSON block does not parse: ${message.slice(0, 160)}` };
-  }
-};
-var braceJson = (text) => {
-  const pairs = [];
-  for (let index = 0; index < text.length; index += 1) {
-    if (text[index] !== "{") continue;
-    const end = matchBrace(text, index);
-    if (end !== -1) pairs.push({ start: index, end });
-  }
-  const topLevel = pairs.filter((pair) => !pairs.some((other) => other.start < pair.start && other.end > pair.end)).sort((left, right) => right.start - left.start);
-  for (const pair of topLevel) {
-    try {
-      return { value: JSON.parse(text.slice(pair.start, pair.end + 1)) };
-    } catch {
-      continue;
-    }
-  }
-  return void 0;
-};
-var schemaProblem = (schema) => {
-  if (!isPlainObject(schema)) return "schema must be an object";
-  if (schema.type !== "object") return 'schema needs "type": "object" at its root';
-  const properties = schema.properties;
-  if (!isPlainObject(properties) || Object.keys(properties).length === 0) return 'schema needs "properties"';
-  const required = schema.required;
-  if (required !== void 0 && (!Array.isArray(required) || required.some((name) => typeof name !== "string"))) return '"required" must be a list of property names';
-  if (Array.isArray(required)) {
-    for (const name of required) {
-      if (typeof name === "string" && !Object.prototype.hasOwnProperty.call(properties, name)) return `"required" names "${name}", which is not in "properties"`;
-    }
-  }
-  if (JSON.stringify(schema).length > 6e3) return "schema is too large (over 6000 characters)";
-  return void 0;
-};
-var validate = (schema, value, path = "$") => {
-  const errors = [];
-  walk(schema, value, path, errors);
-  return errors.slice(0, 20);
-};
-var extractJson = (text) => {
-  const blocks = fencedBlocks(text);
-  const jsonBlocks = blocks.filter((block) => /^json$/i.test(block.lang.trim()));
-  const jsonBlock = jsonBlocks[jsonBlocks.length - 1];
-  if (jsonBlock !== void 0) return parseBlock(jsonBlock.body);
-  const fenced = blocks.filter((block) => {
-    const body = block.body.trim();
-    return body.startsWith("{") || body.startsWith("[");
-  });
-  const fencedBlock = fenced[fenced.length - 1];
-  if (fencedBlock !== void 0) return parseBlock(fencedBlock.body);
-  const braced = braceJson(text);
-  if (braced !== void 0) return braced;
-  return { error: "no JSON block in the reply" };
-};
-var schemaNote = (schema) => `
-
-Answer format (required): put your result in ONE fenced \`\`\`json block near the end of your final reply, before the line that ends the run. It must be valid JSON that matches this schema; keep every string short and factual, and use file paths relative to the project. Anything you write outside that block is read by a person, not parsed.
-
-\`\`\`json-schema
-${JSON.stringify(schema, null, 1)}
-\`\`\``;
-var schemaFixNote = (errors) => `Your last reply did not carry a usable JSON result:
-${errors.slice(0, 10).map((line) => `- ${line}`).join("\n")}
-Reply again with the corrected \`\`\`json block (the whole result, not a patch) and end the run as before. Make no other changes.`;
-var readReply = (schema, text) => {
-  const found = extractJson(text);
-  if ("error" in found) return { errors: [found.error] };
-  const errors = validate(schema, found.value);
-  if (errors.length > 0) return { errors };
-  return { data: found.value };
-};
 
 // hooks/lib/hunt.ts
 var HUNT_MAX_HEADS = 24;
@@ -5056,7 +5323,7 @@ ${plan.heads.map((head) => head.task).join("\n")}`;
     if (found.has(path) || /\/\.claude\/hydra\/(hunts|heads)\//.test(normalized) || normalized.split("/").filter(Boolean).length <= 1 || normalized === "/private/tmp" || ["/dev", "/proc", "/sys", "/etc", "/usr", "/bin", "/sbin", "/opt", "/System", "/Library", "/Applications", "/private/var", "/var"].some((dir) => normalized === dir || normalized.startsWith(`${dir}/`)) || inside(path) || !await isThere(path)) continue;
     found.add(path);
   }
-  return [...found].map((path) => `note: ${path} is outside every Head's folders; pass it in addDirs to let them read it`);
+  return [...found].map((path) => `${path} is outside every Head's folders`);
 };
 var headKey = (plan, head) => {
   const text = JSON.stringify([plan.shared, plan.schema ?? null, plan.refute ?? null, head.name, head.task, head.engine ?? "", head.model ?? "", head.effort ?? "", head.files ?? [], head.check ?? "", head.cwd ?? "", head.shell === true]);
@@ -5064,7 +5331,11 @@ var headKey = (plan, head) => {
   for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619) >>> 0;
   return `${head.name}:${hash.toString(16).padStart(8, "0")}`;
 };
-var refuteTask = (head, shared, author, lens) => {
+var refuteLimits = (author, files) => ({
+  maxMinutes: Math.min(30, Math.max(10, Math.min(15, Math.ceil((author.minutes ?? 0) * 3)), 5 + 2 * files)),
+  maxTurns: Math.min(150, Math.max(40, Math.min(80, Math.ceil((author.turns ?? 0) * 1.5)), 20 + 8 * files))
+});
+var refuteTask = (head, shared, author, lens, limits) => {
   const result = author.data !== void 0 ? JSON.stringify(author.data, null, 1) : author.summary;
   const cut = author.data === void 0 && /characters cut by Hydra|… cut: read the full report/i.test(result);
   const paths = new Set(author.files);
@@ -5084,6 +5355,8 @@ ${head.task}`,
 ${[...paths].map((file) => `- ${file}`).join("\n")}` : "Do not re-read whole files you have already read.",
     result && (result.length > 4e4 || cut) && author.reportPath ? `The full result is in the saved report file ${author.reportPath}; read it there.` : result ? `Its ${author.data !== void 0 ? "result" : "report"}${cut ? " (shortened by Hydra; truncation is not a problem to report)" : ""}:
 ${result}` : "",
+    limits ? `You have ${limits.maxMinutes} minutes and ${limits.maxTurns} turns. Start with what is most likely wrong, and give your verdict by two thirds of them on what you have checked by then: a run that is cut off counts as no verdict.` : "",
+    "A claim that is right but cites a line a little off is not broken: put the right line in `checked` and leave it out of `problems`.",
     'Answer "broken" only for a concrete problem you can point to (file and line where there is one), "holds" when you checked and found none, and "unsure" when you could not check. Never invent a problem to have one. List what you actually checked.'
   ].filter(Boolean).join("\n\n");
 };
@@ -5132,7 +5405,7 @@ var verdictOf = (answers) => {
 var union2 = (a, b) => [.../* @__PURE__ */ new Set([...a, ...b])];
 var outcomeOf2 = (name, ran, hasSchema) => {
   const note = doneNote(ran);
-  return { name, engine: ran.engine, ...ran.model !== void 0 ? { model: ran.model } : {}, status: statusOf(ran, hasSchema), isCached: false, ...ran.check !== void 0 ? { check: ran.check } : {}, files: ran.files, summary: ran.summary, ...ran.data !== void 0 ? { data: ran.data } : {}, ...ran.dataErrors !== void 0 ? { dataErrors: ran.dataErrors } : {}, ...ran.reportPath !== void 0 ? { reportPath: ran.reportPath } : {}, ...ran.cost !== void 0 ? { cost: ran.cost } : {}, ...note !== void 0 ? { note } : {}, ...ran.fallback !== void 0 ? { fallback: ran.fallback } : {}, ...ran.asked !== void 0 ? { asked: ran.asked } : {} };
+  return { name, engine: ran.engine, ...ran.model !== void 0 ? { model: ran.model } : {}, status: statusOf(ran, hasSchema), isCached: false, ...ran.check !== void 0 ? { check: ran.check } : {}, files: ran.files, summary: ran.summary, ...ran.earlier ? { earlier: ran.earlier } : {}, ...ran.checkWhy ? { checkWhy: ran.checkWhy } : {}, ...ran.jsonRounds ? { jsonRounds: ran.jsonRounds } : {}, ...ran.shared?.length ? { shared: ran.shared } : {}, ...ran.data !== void 0 ? { data: ran.data } : {}, ...ran.dataErrors !== void 0 ? { dataErrors: ran.dataErrors } : {}, ...ran.reportPath !== void 0 ? { reportPath: ran.reportPath } : {}, ...ran.cost !== void 0 ? { cost: ran.cost } : {}, ...note !== void 0 ? { note } : {}, ...ran.fallback !== void 0 ? { fallback: ran.fallback } : {}, ...ran.asked !== void 0 ? { asked: ran.asked } : {} };
 };
 async function runHunt(steps) {
   const { plan } = steps;
@@ -5153,20 +5426,23 @@ ${head.task}` : head.task, ...plan.schema ? { schema: plan.schema } : {} });
       }
       let outcome = { ...outcomeOf2(ran.id ?? head.name, ran, plan.schema !== void 0), namedFiles: head.files, cwd: ran.cwd ?? head.cwd };
       const review = async (author, suffix) => {
+        const limits = refuteLimits(ran, union2(ran.files, author.files).length);
         const answers = await Promise.all((plan.refute?.lenses ?? []).map(async (lens, index) => {
           const engine = steps.refuterEngine(ran.engine, index);
           if (engine === void 0) return void 0;
           const reportDir = author.reportPath?.slice(0, author.reportPath.lastIndexOf("/"));
           const addDirs = union2(head.addDirs ?? [], reportDir ? [reportDir] : []);
           try {
-            const result = await steps.runHead({ name: `${head.name}-r${index + 1}${suffix}`, task: refuteTask(head, plan.shared, author, lens), engine, effort: "medium", schema: VERDICT_SCHEMA, ...head.cwd ? { cwd: head.cwd } : {}, ...addDirs.length ? { addDirs } : {}, ...author.minutes !== void 0 ? { maxMinutes: Math.min(15, Math.max(5, Math.ceil(author.minutes * 3))) } : {}, ...author.turns !== void 0 ? { maxTurns: Math.min(80, Math.max(30, Math.ceil(author.turns * 1.5))) } : {} });
+            const result = await steps.runHead({ name: `${head.name}-r${index + 1}${suffix}`, task: refuteTask(head, plan.shared, author, lens, limits), engine, effort: "medium", schema: VERDICT_SCHEMA, ...head.cwd ? { cwd: head.cwd } : {}, ...addDirs.length ? { addDirs } : {}, ...limits });
             return { engine, result };
           } catch {
             return void 0;
           }
         }));
         const present = answers.filter((answer) => answer !== void 0);
-        return { ...verdictOf(present.map((answer) => answer.result.data)), by: present.filter((answer) => usable(answer.result.data)).map((answer) => answer.engine), edited: [...new Set(present.flatMap((answer) => answer.result.files))] };
+        const finished = present.filter((answer) => answer.result.isDone);
+        const unfinished = present.filter((answer) => !answer.result.isDone).map(({ engine, result }) => `${engine} (${result.ending ?? "failed"}${usable(result.data) ? `, leaning to ${String(result.data.verdict)}` : ""}${result.reportPath ? `; ${result.reportPath}` : ""})`);
+        return { ...verdictOf(finished.map((answer) => answer.result.data)), ...unfinished.length ? { unfinished } : {}, by: finished.filter((answer) => usable(answer.result.data)).map((answer) => answer.engine), edited: [...new Set(present.flatMap((answer) => answer.result.files))] };
       };
       if (plan.refute && outcome.status === "done" && !steps.isAborted()) {
         const isReading = !head.files?.length;
@@ -5185,6 +5461,7 @@ ${head.task}` : head.task, ...plan.schema ? { schema: plan.schema } : {} });
             else delete updated.model;
             if (ran.fallback !== void 0) updated.fallback = ran.fallback;
             if (ran.asked !== void 0) updated.asked = ran.asked;
+            if (!updated.earlier && ran.summary && ran.data === void 0) updated.earlier = ran.earlier ?? ran.summary;
             if (isReading && fixed.files.length) updated.readingChanged = fixed.files;
             updated.files = union2(ran.files, fixed.files);
             if (ran.cost !== void 0 && fixed.cost !== void 0) updated.cost = `${ran.cost} + ${fixed.cost}`;
@@ -5211,6 +5488,15 @@ var askedOf = (fallback) => {
   const [engine, ...model] = first.split(/\s+/);
   return engine ? { engine, model: model.join(" ") || void 0 } : void 0;
 };
+var withoutFences = (text) => text.replace(/^[ \t]*```[\s\S]*?^[ \t]*```[ \t]*$/gm, "");
+var saysSomething = (line) => /[A-Za-z]{2}/.test(line.replace(/[*_`#>~|-]/g, ""));
+var blockedReason = (summary) => {
+  const parts = withoutFences(summary).split("\n").map((line) => line.trim()).filter(Boolean);
+  const index = parts.findIndex((line) => /HEAD BLOCKED/i.test(line));
+  const candidates = index < 0 ? parts : [parts[index].replace(/^.*?HEAD BLOCKED\s*:?\s*/i, ""), ...parts.slice(0, index).reverse()];
+  return candidates.find(saysSomething);
+};
+var demoted = (text) => text.replace(/^(#{1,6})(?=\s)/gm, (marks) => "#".repeat(Math.min(6, marks.length + 2)));
 var formatHunt = (result, limit = 14e3) => {
   const done = result.outcomes.filter((outcome) => outcome.status === "done").length;
   const partial = result.outcomes.filter((outcome) => outcome.status === "partial").length;
@@ -5222,25 +5508,22 @@ var formatHunt = (result, limit = 14e3) => {
     const refute = outcome.refute;
     const lines = [`## ${outcome.name} \xB7 ${outcome.engine || "no engine"} \xB7 ${outcome.status}${outcome.status === "blocked" && outcome.check === "passed" ? " (check passed)" : outcome.note ? ` (${outcome.note})` : outcome.check ? ` \xB7 check ${outcome.check}` : ""}${outcome.isCached ? " (cached)" : ""}${refute ? ` \xB7 refute: ${refute.verdict}${refute.by.length ? ` by ${refute.by.join(", ")}` : ""}${refute.fixRounds ? " after a fix" : ""}` : ""}${outcome.cost ? ` \xB7 ${outcome.cost}` : ""}`];
     if (outcome.status === "blocked") {
-      const parts = outcome.summary.split("\n").map((line) => line.trim()).filter(Boolean);
-      const index = parts.findIndex((line) => /HEAD BLOCKED/i.test(line));
-      const reason = index >= 0 ? parts[index].replace(/^.*?HEAD BLOCKED\s*:?\s*/i, "") || parts[index - 1] : parts[0];
+      const reason = blockedReason(outcome.summary);
       if (reason) lines.push(`BLOCKED: ${reason}`);
     }
     if (outcome.status === "done") {
-      let section = false;
-      for (const line of outcome.summary.split("\n")) {
-        if (/^\s*#{1,6}\s+/.test(line) || /^\s*(?:notes|unverified)\s*(?::|$)/i.test(line)) section = /^\s*(?:#{1,6}\s*)?(?:notes|unverified)\b/i.test(line);
-        if (section && /\b(not (yet )?(met|done|implemented|complete)|incomplete|remain(s)? incomplete|could not (finish|complete))\b/i.test(line)) {
-          lines.push(`\u26A0 the Head says: ${line.trim()}`);
-          break;
-        }
-      }
+      const says = incompleteLine(outcome.summary);
+      if (says) lines.push(says);
     }
     if (outcome.status === "blocked" && outcome.check === "passed") {
-      const before = outcome.summary.split(/HEAD BLOCKED/i)[0].trim().split("\n").filter(Boolean).slice(-3).join("\n");
-      if (before) lines.push(`decision: ${before.slice(-600)}`);
+      const before = withoutFences(outcome.summary.split(/HEAD BLOCKED/i)[0]).split("\n").filter(saysSomething).slice(-3).join("\n");
+      if (before) lines.push(`decision: ${before.length > 600 ? `\u2026 ${before.slice(-600).replace(/^\S*\s+/, "")}` : before}`);
     }
+    if (outcome.check === "unknown" && outcome.checkWhy) lines.push(`check: ? UNKNOWN, ${outcome.checkWhy}`);
+    const unread = leftUnread(outcome.data);
+    if (unread) lines.push(`\u26A0 ${unread}`);
+    const weak = weakSources(outcome.data);
+    if (weak) lines.push(`\u26A0 ${weak}`);
     if (outcome.readingChanged?.length) lines.push(`\u26A0 a reading Head changed files in its fix round: ${outcome.readingChanged.join(", ")}`);
     if (outcome.fallback) {
       const asked = outcome.asked ?? askedOf(outcome.fallback);
@@ -5251,14 +5534,22 @@ var formatHunt = (result, limit = 14e3) => {
     if (outcome.namedFiles?.length) {
       const cwd = outcome.cwd ?? "";
       const named = outcome.namedFiles.map((file) => relativeTo(cwd, file));
-      const extra = [...new Set(outcome.files.map((file) => relativeTo(cwd, file)))].filter((file) => !named.includes(file));
+      const changed = new Set(outcome.files.map((file) => relativeTo(cwd, file)));
+      const missed = named.filter((file) => !changed.has(file) && !outcome.shared?.includes(file));
+      if (outcome.status !== "failed" || changed.size > 0) lines.push(`named files: ${named.length - missed.length}/${named.length} changed${missed.length ? `
+\u26A0 named but not changed: ${missed.join(", ")}` : ""}`);
+      const extra = [...changed].filter((file) => !named.includes(file));
       if (extra.length) lines.push(`\u26A0 beyond its files (${extra.length}): ${extra.join(", ")}`);
     }
+    if (refute?.unfinished?.length) lines.push(`refuter did not finish, so it gives no verdict: ${refute.unfinished.join(", ")}`);
     if (refute?.edited.length) lines.push(`\u26A0 a refuter changed files though told not to: ${refute.edited.join(", ")}`);
     if (refute?.problems.length) lines.push("open problems:", ...refute.problems.map((p) => `- [${p.severity}] ${p.file ? `${p.file}${p.line ? `:${p.line}` : ""}: ` : ""}${p.problem}`));
+    if (outcome.earlier) lines.push(`before its fix rounds it reported:
+${demoted(outcome.earlier)}`, "after them:");
+    if (outcome.data !== void 0 || outcome.dataErrors?.length) lines.push(`json: ${outcome.data !== void 0 ? "\u2713 the reply matches the schema" : "\u2717 no usable result"}${outcome.jsonRounds ? ` (after ${outcome.jsonRounds} more round(s) for the JSON)` : ""}`);
     if (outcome.data !== void 0) lines.push(`${outcome.status === "blocked" ? "data (from a blocked Head, not a result)" : "data"}: ${JSON.stringify(outcome.data)}`);
-    else if (outcome.dataErrors?.length) lines.push(`no usable JSON: ${outcome.dataErrors.slice(0, 3).join("; ")}`, outcome.summary);
-    else if (outcome.summary) lines.push(outcome.summary);
+    else if (outcome.dataErrors?.length) lines.push(`no usable JSON: ${outcome.dataErrors.slice(0, 3).join("; ")}`, demoted(outcome.summary));
+    else if (outcome.summary) lines.push(demoted(outcome.summary));
     if (outcome.reportPath) lines.push(`full report: ${outcome.reportPath}`);
     const block = lines.join("\n");
     if (block.length <= share) return block;
@@ -5292,7 +5583,7 @@ async function prepareHead($, hydra, e, launch) {
   const target = typeof e.resume === "string" && e.resume.trim() ? resumeTarget(await readRuns($), e.resume.trim()) : void 0;
   if (target && "deny" in target) return { deny: target.deny };
   const earlier = target?.run;
-  const cwd = earlier?.cwd ?? (typeof e.cwd === "string" && e.cwd ? e.cwd : await $.session.root());
+  const cwd = earlier?.cwd ?? (typeof e.cwd === "string" && e.cwd ? e.cwd : await projectRoot($));
   const writable = await resolveWriteDirs($, cwd, e.writeDirs === void 0 && earlier ? earlier.writeDirs ?? [] : strings(e.writeDirs));
   if ("refusal" in writable) return { deny: writable.refusal };
   const routed = earlier ? { engine: earlier.engine, isNew: false } : resolveHeadEngine(hydra, e.engine, defaultEngine);
@@ -5313,7 +5604,7 @@ async function prepareHead($, hydra, e, launch) {
   const effort = typeof e.effort === "string" ? e.effort : prior?.effort ?? earlier?.effort;
   const schema = e.schema ?? prior?.schema;
   const checkMinutes = typeof e.checkMinutes === "number" ? e.checkMinutes : prior?.checkMinutes;
-  const input = { ...e, ...effort ? { effort } : {}, ...check ? { check } : {}, ...checkMinutes !== void 0 ? { checkMinutes } : {}, writeDirs: writable.dirs, ...asked && !isModelFor(engine, asked) ? { model: void 0 } : {}, ...resumed };
+  const input = { ...e, cwd, ...effort ? { effort } : {}, ...check ? { check } : {}, ...checkMinutes !== void 0 ? { checkMinutes } : {}, writeDirs: writable.dirs, ...asked && !isModelFor(engine, asked) ? { model: void 0 } : {}, ...resumed };
   const task = String(e.task ?? "");
   if (task.includes("/.claude/hydra/hunts/") || task.includes("/.claude/hydra/heads/")) {
     const home = await homeOf($);
@@ -5350,6 +5641,8 @@ var checkOf = (report) => {
   if (/^check: .* ✗ FAILED/m.test(summary)) return "failed";
   return /^check: .* \? UNKNOWN/m.test(summary) ? "unknown" : void 0;
 };
+var checkWhyOf = (report) => /^check: .* \? UNKNOWN, (.+?)(?:: run it yourself.*)?$/m.exec(report.split(REPORT_MARK)[0])?.[1];
+var sharedOf = (report) => /^named to another Head too, so either may have written them: (.+)$/m.exec(report.split(REPORT_MARK)[0])?.[1]?.split(", ");
 var fallbackOf = (report) => /^fallback: (.+)$/m.exec(report.split(REPORT_MARK)[0])?.[1];
 var JSON_FIX_ROUNDS = 2;
 var jsonLine = (errors) => errors ? `json: \u2717 NO USABLE RESULT (${errors.slice(0, 3).join("; ").slice(0, 300)}): read the Head's own text below` : "json: \u2713 the reply matches the schema";
@@ -5383,14 +5676,15 @@ ${fullReport(next)}`);
     reply = readReply(steps.schema, next.fullText ?? headText(next.text));
   }
   const errors = "errors" in reply ? reply.errors : void 0;
-  return { result: { ...original, files: result.files, session: result.session, text: withSummary(original.text, [jsonLine(errors)]) + retries.join("") }, check, ...errors ? { dataErrors: errors } : { data: reply.data } };
+  const flags = "data" in reply ? [leftUnread(reply.data), weakSources(reply.data)].flatMap((flag) => flag ? [`\u26A0 ${flag}`] : []) : [];
+  return { ...retries.length > 0 ? { jsonRounds: retries.length } : {}, result: { ...original, files: result.files, session: result.session, text: withSummary(original.text, [jsonLine(errors), ...flags]) + retries.join("") }, check, ...errors ? { dataErrors: errors } : { data: reply.data } };
 }
-async function untilStopped(run, signal) {
+async function untilStopped(run, signal, grace = async () => void 0) {
   if (signal.aborted) throw new Error("stopped");
   let stop = () => {
   };
   const stopped = new Promise((_, reject) => {
-    stop = () => reject(new Error("stopped"));
+    stop = () => void grace().catch(() => void 0).then(() => reject(new Error("stopped")));
     signal.addEventListener("abort", stop, { once: true });
   });
   try {
@@ -5399,6 +5693,12 @@ async function untilStopped(run, signal) {
     signal.removeEventListener("abort", stop);
   }
 }
+var STOP_GRACE_MS = 5e3;
+var stoppedText = (run, id, now, isHunt) => {
+  const minutes = run?.startedAt !== void 0 ? Math.max(0, ((run.endedAt ?? now) - run.startedAt) / 6e4) : void 0;
+  const details = [minutes !== void 0 ? `${minutes.toFixed(1)} min` : "", run?.turns !== void 0 ? `${run.turns} turns` : ""].filter(Boolean).join(" \xB7 ");
+  return `Stopped ${isHunt ? "because the hunt was stopped" : "by the Lead"}${details ? ` \xB7 ${details}` : ""}${run?.sessionId ? ` \xB7 resume: ${id}` : ""}`;
+};
 async function runStructured($, prepared, signal, schema, reportDir) {
   const { headModel, id, engine, routing } = prepared;
   schema = schema ?? prepared.schema;
@@ -5411,8 +5711,9 @@ async function runStructured($, prepared, signal, schema, reportDir) {
     if (!dir) return result;
     return saveHeadReport($, result, `${dir}/${name}.md`);
   };
+  const grace = () => $.clock.sleep(STOP_GRACE_MS);
   if (!schema) {
-    const result = await save(await untilStopped(() => runHead($, prepared.input, headModel, signal, id, engine, routing), signal), id);
+    const result = await save(await untilStopped(() => runHead($, prepared.input, headModel, signal, id, engine, routing), signal, grace), id);
     return { result, check: checkOf(result.text) };
   }
   const task = String(prepared.input.task ?? "");
@@ -5420,7 +5721,7 @@ async function runStructured($, prepared, signal, schema, reportDir) {
   const retryIds = /* @__PURE__ */ new Map();
   const structured = await readStructured({
     schema,
-    first: async () => save(await untilStopped(() => runHead($, base, headModel, signal, id, engine, routing), signal), id),
+    first: async () => save(await untilStopped(() => runHead($, base, headModel, signal, id, engine, routing), signal, grace), id),
     again: async (round, note, session, files) => {
       const fixId = headName(`${id.slice(0, 14)}-json${round > 1 ? round : ""}`, task, /* @__PURE__ */ new Set([...usedNames, ...(await readRuns($)).map((run) => run.id)]));
       usedNames.add(fixId);
@@ -5505,7 +5806,7 @@ async function runHuntJob($, job, signal) {
   try {
     if (dir) {
       await $.process.run(["/bin/mkdir", "-p", dir]).catch(() => void 0);
-      const root = await $.session.root().catch(() => void 0);
+      const root = await projectRoot($).catch(() => void 0);
       await $.fs.write(`${dir}/tasks.md`, [`# Hunt ${plan.name}`, ...plan.shared ? [`
 ## Shared
 ${plan.shared}`] : [], ...plan.heads.map((head) => `
@@ -5544,9 +5845,7 @@ ${call.task}`, schema: call.schema } : call;
         if (!controller.signal.aborted) throw error;
         const run2 = (await readRuns($)).find((entry) => entry.id === prepared.id);
         const now = await $.clock.now();
-        const minutes = run2?.startedAt !== void 0 ? Math.max(0, ((run2.endedAt ?? now) - run2.startedAt) / 6e4) : void 0;
-        const details = [minutes !== void 0 ? `${minutes.toFixed(1)} min` : "", run2?.turns !== void 0 ? `${run2.turns} turns` : ""].filter(Boolean).join(" \xB7 ");
-        return { id: prepared.id, engine: run2?.engine ?? prepared.engine, isDone: false, ending: "stopped", files: [.../* @__PURE__ */ new Set([...run2?.files ?? [], ...run2?.touched ?? []])], summary: `Stopped ${signal.aborted ? "because the hunt was stopped" : "by the Lead"}${details ? ` \xB7 ${details}` : ""}${run2?.sessionId ? ` \xB7 resume: ${prepared.id}` : ""}`, isResumable: !!run2?.sessionId && RESUMABLE.has(run2.engine ?? prepared.engine) };
+        return { id: prepared.id, engine: run2?.engine ?? prepared.engine, isDone: false, ending: "stopped", files: [.../* @__PURE__ */ new Set([...run2?.files ?? [], ...run2?.touched ?? []])], summary: stoppedText(run2, prepared.id, now, signal.aborted), isResumable: !!run2?.sessionId && RESUMABLE.has(run2.engine ?? prepared.engine) };
       } finally {
         controllers.delete(prepared.id);
         live.delete(prepared.id);
@@ -5554,7 +5853,7 @@ ${call.task}`, schema: call.schema } : call;
       }
       await announceEnding($, prepared.id).catch(() => void 0);
       const { result: result2 } = structured;
-      const cwd = typeof prepared.input.cwd === "string" && prepared.input.cwd ? prepared.input.cwd : await $.session.root();
+      const cwd = typeof prepared.input.cwd === "string" && prepared.input.cwd ? prepared.input.cwd : await projectRoot($);
       const path = dir ? `${dir}/${prepared.id}.md` : void 0;
       const reportPath = path && await $.fs.exists(path).catch(() => false) ? path : void 0;
       const run = (await readRuns($)).find((entry) => entry.id === prepared.id);
@@ -5562,7 +5861,7 @@ ${call.task}`, schema: call.schema } : call;
       const canContinue = result2.session !== void 0 && RESUMABLE.has(result2.session.engine);
       if (!asked.has(call.name)) asked.set(call.name, { call, canContinue });
       const usd = typeof run?.costUsd === "number" && run.costUsd > 0 ? `$${run.costUsd.toFixed(4)}` : void 0;
-      const cost = run?.tokens ? usd ? `${run.tokens} \xB7 ${usd}` : run.tokens : usd;
+      const cost = run?.tokens ? `${run.tokens}${usd ? ` \xB7 ${usd}` : " (plan usage or credits, no dollar cost)"}` : usd;
       const fallback = fallbackOf(result2.text);
       const askedFor = { engine: typeof head.engine === "string" && head.engine ? head.engine : prepared.engine, ...typeof head.model === "string" && head.model ? { model: head.model } : {} };
       return {
@@ -5573,8 +5872,12 @@ ${call.task}`, schema: call.schema } : call;
         isDone: result2.isDone,
         ...result2.ending ? { ending: result2.ending } : {},
         ...structured.check ? { check: structured.check } : {},
+        ...structured.check === "unknown" ? { checkWhy: checkWhyOf(result2.text) } : {},
+        ...structured.jsonRounds ? { jsonRounds: structured.jsonRounds } : {},
+        ...result2.earlierText?.trim() ? { earlier: result2.earlierText.trim() } : {},
+        ...sharedOf(result2.text) ? { shared: sharedOf(result2.text) } : {},
         files: (result2.files ?? []).map((file) => relativeTo(cwd, file)),
-        summary: result2.fullText?.trim() || headSummary(result2.text),
+        summary: [result2.ending === "stopped" ? stoppedText(run, prepared.id, await $.clock.now(), signal.aborted) : "", result2.fullText?.trim() || headSummary(result2.text)].filter(Boolean).join("\n"),
         ...structured.data !== void 0 ? { data: structured.data } : {},
         ...structured.dataErrors ? { dataErrors: structured.dataErrors } : {},
         ...reportPath ? { reportPath } : {},
@@ -5639,6 +5942,7 @@ async function sweepHunts($) {
     if (old.length > 0) await $.process.run(["/bin/rm", "-rf", ...old]).catch(() => void 0);
   }
 }
+var mentionedPaths = /* @__PURE__ */ new Map();
 async function vetHunt($, hydra, plan, defaultEngine) {
   const vetted = /* @__PURE__ */ new Set();
   const unready = /* @__PURE__ */ new Map();
@@ -5666,11 +5970,16 @@ async function vetHunt($, hydra, plan, defaultEngine) {
   const unreadyNotes = [...unready].map(([engine, problem]) => `not started: ${plan.heads.filter((_, index) => headEngines[index] === engine).map((head) => head.name).join(", ")}, because ${ENGINE_LABEL[engine]} is not ready here: ${problem} The other Heads run; send these to another engine.`);
   const firstCheck = plan.heads.find((head) => head.check)?.check;
   if (firstCheck && !await hasCheckConsent($, firstCheck)) return { deny: NO_CHECK_CONSENT };
-  const pathNotes = await outsidePathNotes(plan, await $.session.root(), (path) => $.fs.stat(path).then(() => true, () => false)).catch(() => []);
-  if (pathNotes.length) return { deny: pathNotes.join("\n") };
+  const pathNotes = await outsidePathNotes(plan, await projectRoot($), (path) => $.fs.stat(path).then(() => true, () => false)).catch(() => []);
+  const pathKey = pathNotes.join("\n");
+  if (pathNotes.length && mentionedPaths.get(plan.name) !== pathKey) {
+    mentionedPaths.set(plan.name, pathKey);
+    return { deny: `${pathKey}
+Pass what the Heads must read in addDirs. If these paths are only mentioned, send the same hunt again and it starts.` };
+  }
   await refreshLimits($, [...vetted]);
   const limits = await coolingLines($, [...vetted]).catch(() => []);
-  return { notes: [...unreadyNotes, ...pathNotes, ...limits.length > 0 ? [`limits now: ${limits.join("; ")} (Hydra moves these Heads to another route on its own)`] : []] };
+  return { notes: [...unreadyNotes, ...pathNotes.map((note) => `note: ${note} (started anyway: sent twice)`), ...limits.length > 0 ? [`limits now: ${limits.join("; ")} (Hydra moves these Heads to another route on its own)`] : []] };
 }
 
 // hooks/lib/control.ts
@@ -5685,8 +5994,11 @@ async function runControl($, e, settings) {
     const home = await homeOf($);
     const saved = home ? `
 Reports: ${home}/.claude/hydra/heads/${await $.session.id()}/<head>.md (hunt Heads: ${home}/.claude/hydra/hunts/${await $.session.id()}/<hunt>/<head>.md)` : "";
+    const cooling = await coolingLines($, isAuto(hydra2) ? poolOf(hydra2) : [engineOf(hydra2, defaultEngine)]).catch(() => []);
+    const limits = cooling.length > 0 ? `limits now: ${cooling.join("; ")}
+` : "";
     return { result: `${head} \xB7 ${gate.limit} slots
-${listRuns(visibleRuns(await readRuns($)), now, (id) => controllers.has(id), (id) => gate.position(id), gate.limit)}${saved}` };
+${limits}${listRuns(visibleRuns(await readRuns($)), now, (id) => controllers.has(id), (id) => gate.position(id), gate.limit)}${saved}` };
   }
   if (action === "stop") {
     const list = await readRuns($);
@@ -5761,7 +6073,7 @@ var HEAD_TOOL_DEF = {
       name: { type: "string", description: "Short name to track this Head by, saying what it works on (e.g. prefs-utils, login-tests); lowercase letters, digits and dashes, up to 20. Defaults to one made from the task; made unique with -2, -3." },
       effort: { type: "string", enum: [...HEAD_EFFORTS], description: "Reasoning effort for this Head (default low). Use low when you will check the result, one level up on each retry after a failed check, max first only for subtle work you cannot check. Ignored while the person has fixed a level with /hydra effort=<level>." },
       maxMinutes: { type: "number", description: "Wall-clock limit before the Head is stopped (default 40); it then gets two minutes to write a handoff" },
-      check: { type: "string", description: "Acceptance check: a shell command Hydra runs in cwd once the Head ends (e.g. ./gradlew testDebugUnitTest --tests LoginViewModelTest). It runs as the person, outside the Head's lockdown, so it can build and test what the Head cannot; the Head is told Hydra runs it. On a failure the Head is sent back in the same session with the output, one effort level up, at most twice. A Head that ran out of turns or time after editing is checked too. Scope it to what this Head changes: Heads running in the same cwd share the files. The person is asked once before the first check runs." },
+      check: { type: "string", description: "Acceptance check: a shell command Hydra runs in cwd once the Head ends (e.g. ./gradlew testDebugUnitTest --tests LoginViewModelTest). It runs as the person, outside the Head's lockdown, so it can build and test what the Head cannot; the Head is told Hydra runs it. On a failure the Head is sent back in the same session with the output, one effort level up, at most twice. A Head that ran out of turns or time after editing is checked too. Scope it to what this Head changes: Heads running in the same cwd share the files. Hydra reads the exit code, so do not end the check in `head`, `grep` or another command that hides it (`| tail` is fine). The person is asked once before the first check runs." },
       checkMinutes: { type: "number", description: "Time limit for one run of the check, in minutes (default and maximum 10)" },
       background: { type: "boolean", description: "Return at once; the report arrives later as a message. Use for parallel fan-out." },
       schema: { type: "object", description: "A JSON Schema (root type object, with properties) the Head's result must match: for findings, lists and verdicts you will merge or count. Hydra asks the Head for one fenced json block, checks it, and sends a reply without usable JSON back to the Head up to twice; the report's `json:` line says how it ended. Supported: type, properties, required, items, enum, minItems, maxItems." }

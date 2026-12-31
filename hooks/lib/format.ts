@@ -211,7 +211,16 @@ export const bandLayout = (columns: number, isRouted: boolean) => {
 
 /** What a Head is doing now, or how it ended. */
 export const nowLine = (run: HeadRun) =>
-  run.state === 'done' ? `done${run.costUsd !== undefined ? ` · $${run.costUsd.toFixed(4)}` : run.tokens ? ` · ${run.tokens}` : ''}` : run.activity ?? run.state
+  run.state === 'done' ? ['done', run.tokens, run.costUsd !== undefined && (run.costUsd > 0 || !run.tokens) ? `$${run.costUsd.toFixed(4)}` : ''].filter(Boolean).join(' · ') : run.activity ?? run.state
+
+const QUIET_MS = 5 * 60_000
+
+/** How long a running Head has gone without finishing a tool call, once that is worth a look. */
+export const quietText = (run: HeadRun, now: number) => {
+  const since = run.lastStepAt ?? run.startedAt
+  if (run.state !== 'running' || since === undefined || now - since < QUIET_MS || run.check?.state === 'running') return ''
+  return `no tool call for ${Math.floor((now - since) / 60_000)} min`
+}
 
 export const CODEBUDDY_NO_SPEND = 'CodeBuddy counts credits, not dollars, so Hydra shows tokens per Head instead of spend.'
 export const CODEX_NO_SPEND = 'Codex runs on your ChatGPT plan, not dollars, so Hydra shows tokens per Head instead of spend.'
@@ -325,13 +334,14 @@ export const expectedMarks = (run: Pick<HeadRun, 'expected' | 'touched' | 'files
 }
 
 /** Hydra's report lines on the files the Lead named: how many the Head changed, the ones it never touched and, when no Head in `beside` shared its folder, what it changed beyond them. */
-export const scopeLines = (cwd: string, expected: readonly string[], files: readonly string[], beside: readonly string[] = []) => {
+export const scopeLines = (cwd: string, expected: readonly string[], files: readonly string[], beside: readonly string[] = [], shared: readonly string[] = []) => {
   if (expected.length === 0) return []
   const changed = [...new Set(files.map(file => relativeTo(cwd, file)))]
-  const missed = expected.filter(file => !changed.includes(file))
+  const missed = expected.filter(file => !changed.includes(file) && !shared.includes(file))
   const extra = changed.filter(file => !expected.includes(file))
   return [
     `named files: ${expected.length - missed.length}/${expected.length} changed`,
+    ...(shared.length > 0 ? [`named to another Head too, so either may have written them: ${shared.join(', ')}`] : []),
     ...(missed.length > 0 ? [`⚠ named but not changed: ${missed.join(', ')}`] : []),
     ...(missed.length === expected.length ? renamedHint(missed, extra) : []),
     // Heads that shared the folder may have written those files: the line would blame this Head for their work.
@@ -398,7 +408,9 @@ export const listRuns = (list: readonly HeadRun[], now: number, isLiveProcess: (
           const suffix = place % 100 >= 11 && place % 100 <= 13 ? 'th' : place % 10 === 1 ? 'st' : place % 10 === 2 ? 'nd' : place % 10 === 3 ? 'rd' : 'th'
           const queue = place ? ` · ${place}${suffix} in line, ${limit} slots all busy` : ''
           const hunt = (run as HeadRun & { hunt?: string }).hunt
-          return `${run.id} · ${run.state}${queue}${ghost}${hunt ? ` · hunt ${hunt}` : ''} · ${countsOf(run)} · ${elapsedOf(run, now)} · ${nowLine(run)} · ${run.task.slice(0, 80)}`
+          const engine = run.engine ? ` · ${run.engine} ${shortModel(run.model)}` : ''
+          const quiet = quietText(run, now)
+          return `${run.id} · ${run.state}${queue}${ghost}${hunt ? ` · hunt ${hunt}` : ''}${engine} · ${countsOf(run)} · ${elapsedOf(run, now)} · ${nowLine(run)}${quiet ? ` · ${quiet}` : ''} · ${run.task.slice(0, 80)}`
         })
         .join('\n')
 
@@ -462,6 +474,14 @@ export const overlappingHeads = (runs: readonly HeadRun[], head: { id: string; c
     .filter((name, index, names) => name !== id.replace(RETRY_SUFFIX, '') && names.indexOf(name) === index)
 }
 
+/** The files given to the other Heads that overlap `head` in time and folder, as absolute paths. */
+export const claimedFiles = (runs: readonly HeadRun[], head: { id: string; cwd?: string; startedAt?: number; endedAt?: number }): string[] => {
+  const names = overlappingHeads(runs, head)
+  return runs
+    .filter(run => names.includes(run.id.replace(RETRY_SUFFIX, '')) && run.cwd !== undefined)
+    .flatMap(run => (run.expected ?? []).map(file => canonical(file.startsWith('/') || isWindowsPath(file) ? file : `${run.cwd}/${file}`)))
+}
+
 /** A Head's JSON retry runs under `<name>-json`, `-json2`: it is the same Head in another round, not another Head. */
 const RETRY_SUFFIX = /-json\d*$/
 
@@ -472,6 +492,23 @@ export const renamedHint = (missed: readonly string[], extra: readonly string[])
   const folders = new Set(missed.map(folderOf))
   const nearby = extra.filter(file => folders.has(folderOf(file)))
   return missed.length > 0 && nearby.length === missed.length ? [`⚠ it wrote ${nearby.length} unnamed file(s) in the same folder(s), maybe the named ones under other names: ${nearby.join(', ')}`] : []
+}
+
+const NOT_FINISHED = /\b(?:not (?:yet )?(?:met|done|implemented|complete|audited)|incomplete|could not (?:finish|complete)|still needs? (?:a|to be|work))\b/i
+
+/** The Head's own word, in its Notes or Unverified, that the job is not whole: a finished run does not say so anywhere else. */
+export const incompleteLine = (text: string): string | undefined => {
+  let section = false
+  let isFenced = false
+  for (const raw of text.split('\n')) {
+    const line = raw.trim()
+    if (line.startsWith('```')) { isFenced = !isFenced; continue }
+    if (isFenced || /^["'{}[\]]/.test(line)) continue
+    const plain = line.replace(/^[#*_\s]+/, '')
+    if (/^#{1,6}\s+/.test(line) || /^(?:done|changed|notes|unverified)\b[*_]*\s*(?::|$)/i.test(plain)) section = /^(?:notes|unverified)\b/i.test(plain)
+    if (section && NOT_FINISHED.test(line)) return `⚠ the Head says: ${line.slice(0, 300)}`
+  }
+  return undefined
 }
 
 const REPORT_HEAD_CHARS = 5_000
@@ -557,14 +594,33 @@ export const withOutsideFiles = (report: string, cwd: string, files: readonly st
   return cleaned.replace(EDITED_LINE, match => warning + match) + report.slice(summary.length)
 }
 
-/** Separates file-tool edits from check output and other writes in the folder. */
-export const attributeFiles = (cwd: string, named: readonly string[], changed: readonly string[], times: Readonly<Record<string, number>>, checked: Readonly<Record<string, number>>) => {
+/** Separates a Head's edits from check output and other writes in the folder. A file the Lead gave this Head (`expected`) and no Head beside it (`claimed`) is its own however it was written. */
+export const attributeFiles = (cwd: string, named: readonly string[], changed: readonly string[], times: Readonly<Record<string, number>>, checked: Readonly<Record<string, number>>, expected: readonly string[] = [], claimed: readonly string[] = []) => {
   const clean = (file: string) => relativeTo(cwd, file)
   const allowed = (file: string) => !/(?:^|\/)(?:\.commandcode|\.codebuddy|\.workbuddy|\.opencode)(?:\/|$)/.test(clean(file))
-  const edits = [...new Set(named.map(clean).filter(allowed))]
-  const others = [...new Set(changed.map(clean).filter(allowed))].filter(file => !edits.includes(file))
+  const touched = [...new Set(named.map(clean).filter(allowed))]
+  const others = [...new Set(changed.map(clean).filter(allowed))].filter(file => !touched.includes(file))
   const check = others.filter(file => times[file] !== undefined && times[file] === checked[file])
-  return { edits, check, folder: others.filter(file => !check.includes(file)) }
+  const given = others.filter(file => !check.includes(file) && times[file] !== undefined && expected.includes(file))
+  const shared = given.filter(file => claimed.some(other => clean(other) === file))
+  const edits = [...touched, ...given.filter(file => !shared.includes(file))]
+  return { edits, check, shared, folder: others.filter(file => !check.includes(file) && !edits.includes(file)) }
+}
+
+const OVERWRITTEN_LABEL = '⚠ changed files that already had uncommitted edits before this Head started'
+
+/** Splits the uncommitted-edits warning: a file this Head is not known to have written may be someone else's work. */
+export const withOwnOverwrites = (report: string, edits: readonly string[]) => {
+  const summary = summaryOfReport(report)
+  return summary.replace(new RegExp(`^${OVERWRITTEN_LABEL}: (.*)$`, 'm'), (_, list: string) => {
+    const files = list.split(', ')
+    const own = files.filter(file => edits.includes(file))
+    const others = files.filter(file => !edits.includes(file))
+    return [
+      ...(own.length ? [`${OVERWRITTEN_LABEL}: ${own.join(', ')}`] : []),
+      ...(others.length ? [`had uncommitted edits at the start and changed again during this Head, maybe by someone else: ${others.join(', ')}`] : []),
+    ].join('\n')
+  }) + report.slice(summary.length)
 }
 
 /** Marks stats measured against the commit for files that were already uncommitted. */
@@ -581,7 +637,7 @@ export const withOtherWrites = (report: string, check: readonly string[], folder
   const summary = summaryOfReport(report)
   const listed = new Set([...summary.matchAll(new RegExp(`^${FOLDER_LABEL}: (.*)$`, 'gm'))].flatMap(match => match[1]!.split(', ')))
   const unlisted = folder.filter(file => !listed.has(file))
-  return summary.replace(EDITED_LINE, match => match + line('check wrote', check) + line(FOLDER_LABEL, unlisted)) + report.slice(summary.length)
+  return summary.replace(EDITED_LINE, match => match + line('changed while the check ran (by the check, or by someone else)', check) + line(FOLDER_LABEL, unlisted)) + report.slice(summary.length)
 }
 
 /** `git diff --numstat -z` rows and `git ls-files --others -z` paths as one stat per file: `+12 −3`, or `new` for a file git does not track yet. */
@@ -645,6 +701,10 @@ export const formatReport = (head: {
   restored?: readonly string[]
   /** Other Heads that ran in the same folder, or one inside or holding it, during this Head. */
   alsoRan?: readonly string[]
+  /** The level the Head was asked for, when its model rounded it to another. */
+  askedEffort?: string
+  /** Input tokens read from the engine's cache, out of the input total. */
+  cachedTokens?: number
   /** False when the Head made no file-write tool calls of its own: folder changes are not blamed on it. */
   wrote?: boolean
 }) => {
@@ -654,9 +714,10 @@ export const formatReport = (head: {
   const folderFiles = head.wrote === false ? [...new Set(head.files.map(file => relativeTo(head.cwd, file)))] : []
   const lines = [
     ...damageLines({ ...head, files: ownFiles }),
-    `head ${head.id} · ${head.model}${head.effort ? ` · effort ${head.effort}` : ''} · ${head.finished ? 'finished' : 'NOT finished'} · exit ${head.exit} · ${head.rounds} round(s) · ${turns} turns · ${head.tokens ?? `$${(head.usd ?? 0).toFixed(4)}`}${took}`,
+    `head ${head.id} · ${head.model}${head.effort ? ` · effort ${head.effort}${head.askedEffort && head.askedEffort !== head.effort ? ` (asked ${head.askedEffort}; the model has no such level)` : ''}` : ''} · ${head.finished ? 'finished' : 'NOT finished'} · exit ${head.exit} · ${head.rounds} round(s) · ${turns} turns · ${head.tokens ?? `$${(head.usd ?? 0).toFixed(4)}`}${took}`,
     `session ${head.sessionId ?? 'none'} (${resumeCommand(head.engine ?? DEFAULT_ENGINE)} ${head.sessionId ?? '<id>'}) · cwd ${head.cwd}`,
   ]
+  if (head.cachedTokens) lines.push(`${compactNumber(head.cachedTokens)} of the input tokens were read from cache`)
   const stop = head.finished ? undefined : stopLine({ ...head, files: ownFiles })
   if (stop) lines.push(stop)
   if (head.rulesNote) lines.push(`rules: ${head.rulesNote}`)
@@ -671,7 +732,7 @@ export const formatReport = (head: {
   if (head.reverted && head.reverted.length > 0) lines.push(`⚠ put back to the committed version during this Head (uncommitted edits there are gone): ${head.reverted.map(file => relativeTo(head.cwd, file)).join(', ')}`)
   if (head.deleted && head.deleted.length > 0) lines.push(`deleted during this Head (had uncommitted edits or were new at the start): ${head.deleted.map(file => relativeTo(head.cwd, file)).join(', ')}`)
   if (head.restored && head.restored.length > 0) lines.push(`⚠ rewritten during this Head and now identical to the committed version (if anyone edited them while it ran, those edits are gone): ${head.restored.map(file => relativeTo(head.cwd, file)).join(', ')}`)
-  if (head.overwritten && head.overwritten.length > 0) lines.push(`⚠ changed files that already had uncommitted edits before this Head started: ${head.overwritten.map(file => relativeTo(head.cwd, file)).join(', ')}`)
+  if (head.overwritten && head.overwritten.length > 0) lines.push(`${OVERWRITTEN_LABEL}: ${head.overwritten.map(file => relativeTo(head.cwd, file)).join(', ')}`)
   if (head.alsoRan && head.alsoRan.length > 0) lines.push(`⚠ ${head.alsoRan.join(', ')} also ran in this folder during this Head; the edited list may include their files`)
   const refused = head.denied.filter(d => d.tool !== 'sandbox')
   const sandboxed = head.denied.filter(d => d.tool === 'sandbox')

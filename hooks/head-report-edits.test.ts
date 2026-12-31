@@ -5,7 +5,7 @@
 import type { HeadRun } from '../types'
 import { expect, test } from 'claude-code/testing'
 
-import { attributeFiles, formatReport, overlappingHeads, priorEditStats, renamedHint, scopeLines, withEdits, withOtherWrites } from './lib/format'
+import { attributeFiles, claimedFiles, formatReport, incompleteLine, overlappingHeads, priorEditStats, renamedHint, scopeLines, withEdits, withOtherWrites, withOwnOverwrites } from './lib/format'
 
 type Report = Parameters<typeof formatReport>[0]
 
@@ -102,16 +102,16 @@ test('counts a Head still running when this one ended, and one that started whil
 
 test('attributes only named tool edits and excludes Hydra lockdown files', () => {
   const files = attributeFiles('/p', ['/p/src/a.ts', '.commandcode/settings.local.json', '.opencode/config.json'], ['/p/src/a.ts', '/p/.codebuddy/settings.json', '/p/.workbuddy/settings.json', '/p/shell.ts', '/p/lead.ts'], {}, {})
-  expect(files).toEqual({ edits: ['src/a.ts'], check: [], folder: ['shell.ts', 'lead.ts'] })
+  expect(files).toEqual({ edits: ['src/a.ts'], check: [], shared: [], folder: ['shell.ts', 'lead.ts'] })
   expect(scopeLines('/p', ['src/a.ts', 'lead.ts'], files.edits)).toEqual(['named files: 1/2 changed', '⚠ named but not changed: lead.ts'])
 })
 
 test('separates check writes only when their last write was during a check', () => {
   const files = attributeFiles('/p', ['named.ts'], ['named.ts', 'build/a', 'build/b', 'later.ts'], { 'named.ts': 1, 'build/a': 2, 'build/b': 3, 'later.ts': 5 }, { 'named.ts': 1, 'build/a': 2, 'build/b': 3, 'later.ts': 4 })
-  expect(files).toEqual({ edits: ['named.ts'], check: ['build/a', 'build/b'], folder: ['later.ts'] })
+  expect(files).toEqual({ edits: ['named.ts'], check: ['build/a', 'build/b'], shared: [], folder: ['later.ts'] })
   const text = withOtherWrites(withEdits(report({ files: ['/p/build/a'] }), '/p', files.edits), files.check, files.folder)
-  expect(text).toContain('edited (1): named.ts\ncheck wrote: build/a, build/b\nchanged in the folder during the run, not through this Head\'s file tools: later.ts')
-  expect(withOtherWrites(report(), Array.from({ length: 10 }, (_, i) => `f${i}`), [])).toContain('check wrote: f0, f1, f2, f3, f4, f5, f6, f7 and 2 more')
+  expect(text).toContain('edited (1): named.ts\nchanged while the check ran (by the check, or by someone else): build/a, build/b\nchanged in the folder during the run, not through this Head\'s file tools: later.ts')
+  expect(withOtherWrites(report(), Array.from({ length: 10 }, (_, i) => `f${i}`), [])).toContain('by someone else): f0, f1, f2, f3, f4, f5, f6, f7 and 2 more')
 })
 
 test('labels stats for edits and untracked files that existed before the Head', () => {
@@ -169,4 +169,32 @@ test('neutralizes a duplicate head report marker inside the Head output', () => 
   expect(text.match(/^--- head report ---$/gm)?.length).toBe(1)
   expect(text).toContain('Opening')
   expect(text).toContain('Full report')
+})
+
+test('a named file a Head wrote through its shell is its edit, unless the check wrote it or another Head was given it too', () => {
+  const times = { 'a.ts': 2, 'b.ts': 3, 'c.ts': 4, 'lead.ts': 5 }
+  const files = attributeFiles('/p', [], ['/p/a.ts', '/p/b.ts', '/p/c.ts', '/p/lead.ts'], times, { 'b.ts': 3 }, ['a.ts', 'b.ts', 'c.ts', 'd.ts'], ['/p/c.ts'])
+  expect(files).toEqual({ edits: ['a.ts'], check: ['b.ts'], shared: ['c.ts'], folder: ['c.ts', 'lead.ts'] })
+  expect(scopeLines('/p', ['a.ts', 'c.ts', 'd.ts'], files.edits, ['other'], files.shared)).toEqual([
+    'named files: 2/3 changed', 'named to another Head too, so either may have written them: c.ts', '⚠ named but not changed: d.ts',
+  ])
+})
+
+test('collects the files given to the Heads beside this one, against their own folder', () => {
+  const own = { ...run('head-b', '/p/app', 1000, 2000), expected: ['mine.ts'] }
+  const runs = [own, { ...run('beside', '/p', 1500, 2500), expected: ['app/x.ts', '/p/y.ts'] }, { ...run('earlier', '/p/app', 0, 900), expected: ['old.ts'] }]
+  expect(claimedFiles(runs, own)).toEqual(['/p/app/x.ts', '/p/y.ts'])
+})
+
+test('blames a Head only for the uncommitted files it is known to have written', () => {
+  const text = withOwnOverwrites(report({ overwritten: ['/p/a.ts', '/p/lead.ts'] }), ['a.ts'])
+  expect(text).toContain('⚠ changed files that already had uncommitted edits before this Head started: a.ts\nhad uncommitted edits at the start and changed again during this Head, maybe by someone else: lead.ts')
+  expect(withOwnOverwrites(report({ overwritten: ['/p/lead.ts'] }), [])).not.toContain('⚠ changed files')
+})
+
+test('quotes a finished Head that says its own job is incomplete, but not its JSON or its plain sections', () => {
+  expect(incompleteLine('Done: all\nNotes: The requested crawl is incomplete.\nHEAD DONE')).toBe('⚠ the Head says: Notes: The requested crawl is incomplete.')
+  expect(incompleteLine('**Unverified:**\n- 47 frames still need a full comparison')).toContain('47 frames')
+  expect(incompleteLine('Notes:\n```json\n"summary": "cards are incomplete"\n```')).toBeUndefined()
+  expect(incompleteLine('Changed: handles incomplete rows\nNotes: none')).toBeUndefined()
 })

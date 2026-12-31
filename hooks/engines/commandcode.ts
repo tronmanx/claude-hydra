@@ -508,7 +508,7 @@ async function runLockedHead(
   void refreshHeads($)
 
   const text = formatReport({
-    id, model, effort: round.effort, cwd, sessionId, finished: isDone, ending, cap: ended.cap, maxTurns, startedAt, endedAt, rounds, turns, usd: report.usd, files: report.files, denied: report.denied,
+    id, model, effort: round.effort, askedEffort: await effortNow(), cwd, sessionId, finished: isDone, ending, cap: ended.cap, maxTurns, startedAt, endedAt, rounds, turns, usd: report.usd, files: report.files, denied: report.denied,
     finalText: round.finalText, exit: exitOf({ ...ended, ending }, { minutes, stopped }), errors: round.errors,
     rulesNote, writeDirs: head.writeDirs,
     reverted: edits.reverted, deleted: edits.deleted, restored: edits.restored, overwritten: edits.overwritten, alsoRan: edits.alsoRan,

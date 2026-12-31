@@ -8,17 +8,18 @@ import type { EngineInterface } from 'claude-code'
 import { AGY_NOT_SIGNED_IN, agyRoundErrors, agySettings, writeAgyHome } from './engines/agy'
 import { signedInOf } from './lib/accounts'
 import type { Account } from './lib/accounts'
-import { AGY_TOKEN } from './lib/engines'
+import { AGY_TOKEN, AGY_UNIFIED_MARKER } from './lib/engines'
 import { formatReport } from './lib/format'
 import { resetPlatform } from './lib/platform'
 import { preflight, resetPreflight } from './lib/runtime'
 
 const HOME = '/Users/me'
 const TOKEN = `${HOME}/${AGY_TOKEN}`
+const MARKER = `${HOME}/${AGY_UNIFIED_MARKER}`
 const NEEDS = { addDirs: [], shell: false }
 
-/** A `$` for one Head's setup: `files` are the paths that exist, and `runs` and `writes` record what Hydra did. */
-const agyHome = (files: readonly string[] = [], platform: 'darwin' | 'linux' = 'darwin') => {
+/** A `$` for one Head's setup: `files` are the paths that exist, `status` is what `agy login --status` exits with (absent: an agy without it), and `runs` and `writes` record what Hydra did. */
+const agyHome = (files: readonly string[] = [], platform: 'darwin' | 'linux' = 'darwin', status?: 0 | 1) => {
   const runs: string[][] = []
   const writes: { path: string; text: string }[] = []
   const $ = {
@@ -34,6 +35,8 @@ const agyHome = (files: readonly string[] = [], platform: 'darwin' | 'linux' = '
         runs.push(argv)
         if (argv[0] === 'uname') return { exitCode: 0, stdout: platform === 'darwin' ? 'Darwin\n' : 'Linux\n', stderr: '' }
         if (argv[0] === 'python3') return { exitCode: 0, stdout: 'Python 3.12.0\n', stderr: '' }
+        if (argv.includes('login') && argv.at(-1) === '--help') return { exitCode: 0, stdout: status === undefined ? 'Usage of agy' : 'Flags:\n  --status  Check', stderr: '' }
+        if (argv.at(-1) === '--status') return { exitCode: status ?? 1, stdout: 'someone@example.com', stderr: '' }
         if (argv[0] === '/usr/bin/find') return { exitCode: 1, stdout: '', stderr: '' }
         return { exitCode: 0, stdout: '', stderr: '' }
       },
@@ -64,6 +67,34 @@ test('links the macOS keychain into the Head\'s HOME when agy keeps no token fil
   expect(settings.permissions.deny).toContain(`write_file(${dir}/Library)`)
 })
 
+test('brings the unified sign-in marker and the keychain, even beside an old token file', async () => {
+  for (const files of [[MARKER], [MARKER, TOKEN]]) {
+    resetPlatform()
+    const { $, runs } = agyHome(files, 'darwin')
+    const dir = await writeAgyHome($, '/p/app', 'h1', NEEDS)
+    expect(runs).toContainEqual(['/bin/cp', '-p', MARKER, `${dir}/${AGY_UNIFIED_MARKER}`])
+    expect(runs).toContainEqual(['/bin/ln', '-s', '/Users/me/Library/Keychains', `${dir}/Library/Keychains`])
+  }
+  resetPlatform()
+  const linux = agyHome([MARKER], 'linux')
+  await writeAgyHome(linux.$, '/p/app', 'h1', NEEDS)
+  expect(linux.runs.some(argv => argv[0] === '/bin/cp')).toBe(true)
+  expect(linux.runs.some(argv => argv[0] === '/bin/ln')).toBe(false)
+})
+
+test('asks agy itself about a keyring sign-in, where it can', async () => {
+  const account: Account = { engine: 'agy', name: 'default' }
+  for (const files of [[], [MARKER], [MARKER, TOKEN]]) {
+    expect(await signedInOf(agyHome(files, 'darwin', 0).$, account, true)).toBe(true)
+    expect(await signedInOf(agyHome(files, 'darwin', 1).$, account, true)).toBe(false)
+  }
+  resetPlatform()
+  resetPreflight()
+  expect(await preflight(agyHome([MARKER], 'darwin', 0).$, 'agy')).toEqual({ problems: [], warnings: [] })
+  resetPreflight()
+  expect((await preflight(agyHome([MARKER], 'darwin', 1).$, 'agy')).problems[0]).toContain('Antigravity is not signed in')
+})
+
 test('starts an Antigravity Head on Linux with no token file, leaving agy to find its keyring sign-in', async () => {
   resetPlatform()
   const { $, runs } = agyHome([], 'linux')
@@ -79,7 +110,7 @@ test('denies an Antigravity Head its own Library folder, with a shell too', asyn
   expect(settings.permissions.deny).toContain(`read_file(${headHome}/Library)`)
   expect(settings.permissions.deny).toContain(`write_file(${headHome}/Library)`)
   // The deny is a path rule like the credential folders', so a shell does not drop it.
-  expect(settings.permissions.allow).toContain('command(*)')
+  expect(settings.permissions.deny).not.toContain('command(*)')
   expect(settings.permissions.deny).toContain(`read_file(${HOME}/Library/Keychains)`)
 })
 

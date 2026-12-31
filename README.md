@@ -143,7 +143,7 @@ Per engine (verified live on macOS, a case-insensitive disk; see the changelog):
 Claude can give a Head a `check`, a shell command such as `./gradlew testDebugUnitTest --tests LoginViewModelTest`. When the Head finishes, Hydra runs it in the project:
 - **passed:** the report says `check: … ✓ passed`. Claude still reads the diff;
 - **failed:** the Head is sent back, in the same session where the engine can continue one, with the check's last 60 lines of output, one effort level up (unless you fixed the level), at most twice. The report shows every try (`3 tries: ✗ ✗ ✓`) and, if it never passed, `✗ FAILED` with the output;
-- **could not run** (not found, no start, over its time limit): the report says `? UNKNOWN` and the Head is not retried.
+- **could not run** (not found, no start, over its time limit), or failed only in files given to another Head: the report says `? UNKNOWN` and the Head is not retried. While Heads beside it are still editing, Hydra first waits for them and runs the check again.
 
 A Head that ran out of turns or time, or stalled, after editing files is checked too: if the check passes, the work is done and the report says the Head never reported `HEAD DONE`. A Head that was blocked, stopped or failed is not checked.
 

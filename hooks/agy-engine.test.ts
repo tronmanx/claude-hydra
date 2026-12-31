@@ -31,6 +31,16 @@ test('attributes completed write and edit calls to the Head', () => {
   expect(text).toContain("changed in the folder during the run, not through this Head's file tools: src/other.ts")
 })
 
+test('reads the edits agy 1.6 names with a Path parameter', () => {
+  const state = newAgyState()
+  foldAgyRow(tool(1, 'edit_file', { Path: '/project/src/a.ts' }), state)
+  foldAgyRow(tool(2, 'write_file', { Path: '/project/src/b.ts' }), state)
+  expect(agyReportFiles(state, '/project', ['/project/src/a.ts', '/project/src/b.ts'])).toEqual({ files: ['/project/src/a.ts', '/project/src/b.ts'], folder: [] })
+  foldAgyRow(tool(3, 'write_file', { Path: '/other/x.ts' }, 'ACTIVE'), state)
+  foldAgyRow({ event: 'result', result: { status: 'ERROR', denied_actions: [{ action: 'write_file', display_name: 'Edit' }] } }, state)
+  expect(state.denied[0]?.target).toBe('/other/x.ts')
+})
+
 test('reports folder changes neutrally when the Head only reads', () => {
   const state = newAgyState()
   foldAgyRow(tool(1, 'view_file', { AbsolutePath: '/project/src/a.ts' }), state)
@@ -50,14 +60,11 @@ test('resolves relative edit paths before comparing folder changes', () => {
   expect(result.folder).toEqual(['other.ts'])
 })
 
-test('read-only settings leave search tools available under the read rules', () => {
+test('read-only settings deny the shell and the protected reads', () => {
   const settings = agySettings('/project', { addDirs: ['/extra'], shell: false }, '/home/me', ['/project/.env'])
   expect(settings.permissions.deny).toContain('command(*)')
   expect(settings.permissions.allow).toContain('read_file(/extra/)')
   expect(settings.permissions.deny).toContain('read_file(/project/.env)')
   expect(settings.permissions.deny).toContain('read_file(/project/.git/)')
   expect(settings.permissions.deny.some(rule => rule.startsWith('read_file(/home/me/.ssh'))).toBe(true)
-  for (const name of ['list_dir', 'find_by_name', 'grep_search', 'codebase_search', 'view_file']) {
-    expect(settings.permissions.deny.some(rule => rule.startsWith(`${name}(`))).toBe(false)
-  }
 })

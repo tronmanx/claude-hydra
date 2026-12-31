@@ -89,6 +89,16 @@ def snapshot(roots):
     return hashes
 
 
+def committed_since(path, since_ms):
+    """Whether commits made since `since_ms` changed `path`: its edits are in git, not lost."""
+    folder, name = os.path.split(path)
+    try:
+        start = subprocess.run(['git', '-C', folder, 'rev-list', '-1', f'--before={int(since_ms // 1000)}', 'HEAD'], capture_output=True, text=True, timeout=20).stdout.strip()
+        return bool(start) and subprocess.run(['git', '-C', folder, 'diff', '--quiet', start, 'HEAD', '--', name], capture_output=True, timeout=20).returncode == 1
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def compare(snapshot_path, since_ms, roots):
     """The snapshot files changed, put back to the committed version, or deleted."""
     with open(snapshot_path, encoding='utf-8') as file:
@@ -104,6 +114,8 @@ def compare(snapshot_path, since_ms, roots):
         now = digest(path)
         if now is not None and now != sha:
             if path not in uncommitted:
+                if committed_since(path, since_ms):
+                    continue
                 reverted.append(path)
             else:
                 overwritten.append(path)

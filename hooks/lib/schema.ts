@@ -193,7 +193,46 @@ export const extractJson = (text: string): { value: unknown } | { error: string 
 
 /** The instruction that tells an agent to answer with matching JSON. */
 export const schemaNote = (schema: Schema): string =>
-  `\n\nAnswer format (required): put your result in ONE fenced \`\`\`json block near the end of your final reply, before the line that ends the run. It must be valid JSON that matches this schema; keep every string short and factual, and use file paths relative to the project. Anything you write outside that block is read by a person, not parsed.\n\n\`\`\`json-schema\n${JSON.stringify(schema, null, 1)}\n\`\`\``
+  `${SCHEMA_START} put your result in ONE fenced \`\`\`json block near the end of your final reply, before the line that ends the run. It must be valid JSON that matches this schema; keep every string short and factual, and use file paths relative to the project. Anything you write outside that block is read by a person, not parsed.\n\n\`\`\`json-schema\n${JSON.stringify(schema, null, 1)}\n\`\`\``
+
+const UNREAD_KEY = /^(?:not|un)_?(?:read|checked|audited|verified|reviewed|covered)(?:_?(?:files|areas|parts))?$/i
+
+/** What a result says its Head left unread, when it carries such a list. */
+export const leftUnread = (data: unknown): string | undefined => {
+  if (!isPlainObject(data)) return undefined
+  for (const [key, value] of Object.entries(data)) {
+    if (!UNREAD_KEY.test(key) || !Array.isArray(value) || value.length === 0) continue
+    const names = value.slice(0, 5).map(item => (typeof item === 'string' ? item : JSON.stringify(item)).slice(0, 80))
+    return `the Head left ${value.length} item(s) in \`${key}\`, so its result is partial: ${names.join(', ')}${value.length > 5 ? ', …' : ''}`
+  }
+  return undefined
+}
+
+const SOURCE_KEY = /^(?:source|url|link|citation)s?(?:_?(?:url|link)s?)?$/i
+const REDIRECT = /^https?:\/\/(?:vertexaisearch\.cloud\.google\.com\/|(?:www\.)?google\.[a-z.]+\/url\b)/i
+const BARE_SITE = /^https?:\/\/[^/]+\/?$/i
+
+/** Sources that cannot be followed back to a claim: search redirects and bare home pages. */
+export const weakSources = (data: unknown): string | undefined => {
+  const found: string[] = []
+  const collect = (value: unknown, isSource: boolean) => {
+    if (typeof value === 'string') { if (isSource && (REDIRECT.test(value) || BARE_SITE.test(value))) found.push(value) }
+    else if (Array.isArray(value)) for (const item of value) collect(item, isSource)
+    else if (isPlainObject(value)) for (const [key, item] of Object.entries(value)) collect(item, SOURCE_KEY.test(key))
+  }
+  collect(data, false)
+  return found.length > 0 ? `${found.length} source(s) are search redirects or bare home pages, not the page itself: ${[...new Set(found)].slice(0, 3).map(url => url.slice(0, 80)).join(', ')}` : undefined
+}
+
+const SCHEMA_START = '\n\nAnswer format (required):'
+
+/** The answer format a task asks for, to repeat where a session may have lost it. */
+export const schemaPart = (task: string) => {
+  const at = task.lastIndexOf(SCHEMA_START)
+  if (at < 0) return ''
+  const end = task.indexOf('\n```', task.indexOf('```json-schema', at) + 3)
+  return end < 0 ? '' : task.slice(at, end + 4)
+}
 
 /** The instruction that asks an agent to redo a reply with corrected JSON. */
 export const schemaFixNote = (errors: readonly string[]): string =>

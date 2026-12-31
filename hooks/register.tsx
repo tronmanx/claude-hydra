@@ -10,7 +10,7 @@ import { sweepBuddySettings } from './engines/codebuddy'
 import { sweepCodexTemps } from './engines/codex'
 import { writeRules } from './engines/commandcode'
 import { sweepOpenCodeFiles } from './engines/opencode'
-import { coolingLines, isStrategy, timeOf, parseAccountsArgs, runAccountsCommand, setAccountStrategy } from './lib/accounts'
+import { coolingLines, isStrategy, refreshLimits, timeOf, parseAccountsArgs, runAccountsCommand, setAccountStrategy } from './lib/accounts'
 import { EFFORTS, effortModeOf, isEffortMode } from './lib/effort'
 import type { EffortMode } from './lib/effort'
 import { AUTO, DEFAULT_ENGINE, ENGINES, ENGINE_LABEL, engineLabel, engineOf, headModelFor, isAuto, isEngine, isModelFor, parseEngineList, poolOf } from './lib/engines'
@@ -24,7 +24,7 @@ import type { Launch } from './lib/launch'
 import { planOnboarding, setupCard, takeWelcome, onlyReadyNote } from './lib/onboarding'
 import { pauseOneSecond } from './lib/platform'
 import { HYDRA_HELP, HYDRA_POLICY, ROUTES, STATUSLINE_HELP, SURGE_LABEL, SURGE_OFF_HINT, SURGE_POLICY, parseHydraArgs } from './lib/policy'
-import { announceEnding, backgroundJobs, controllers, createReplyBox, hasConsent, hasConsentAll, pendingPrompts, preflight, preflightText, readyEngines, refreshHeads, refreshStatus, setConfiguredEngine, storeLead, sweepStatusFiles, waitForResult } from './lib/runtime'
+import { announceEnding, backgroundJobs, controllers, createReplyBox, hasConsent, hasConsentAll, pendingPrompts, preflight, preflightText, projectRoot, readyEngines, refreshHeads, refreshStatus, setConfiguredEngine, storeLead, sweepStatusFiles, waitForResult } from './lib/runtime'
 import type { HeadResult } from './lib/runtime'
 import { setExtraHomeRead } from './lib/safety'
 import { schemaProblem } from './lib/schema'
@@ -400,6 +400,8 @@ export const register: Register = (on, options) => {
 
     const policy = { id: 'hydra:policy', text: HYDRA_POLICY(hydra.headModel, effortModeOf(hydra), isAuto(hydra) ? AUTO : engineOf(hydra, defaultEngine), poolOf(hydra), { fallback: isFallbackOn, pinned: hydra.pinned === true }), scope: 'session' as const }
     const cooling = await coolingLines($, isAuto(hydra) && hydra.pinned ? poolOf(hydra) : ENGINES).catch(() => [])
+    // Read in the background, so a limit that no longer holds is gone from the next prompt.
+    if (cooling.some(line => line.startsWith('agy'))) void refreshLimits($, ['agy'])
     const limited = cooling.length > 0 ? [{ id: 'hydra:limits', text: `- Usage limits in force now (Hydra moves a Head off these on its own; route new work elsewhere): ${cooling.join('; ')}.`, scope: 'session' as const }] : []
 
     const surged = hydra.surge ? [{ id: 'hydra:surge', text: SURGE_POLICY(hydra.surge, 'session'), scope: 'session' as const }] : []
@@ -457,7 +459,7 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: HUNT_TOOL }, async ($, e, next) => {
     const hydra = await readMode($)
     if (!hydra?.isOn) return { deny: 'Hydra is off. The person turns it on with /hydra.' }
-    const parsed = parseHunt(e as Record<string, unknown>, await $.session.root())
+    const parsed = parseHunt(e as Record<string, unknown>, await projectRoot($))
     if ('deny' in parsed) return { deny: parsed.deny }
     const { plan } = parsed
     const running = huntControllers.get(plan.name)

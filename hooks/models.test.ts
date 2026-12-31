@@ -18,6 +18,18 @@ test('usage lists model membership and blocks only the spent group', async () =>
   expect(agyBlockedUntil(buckets, 'gemini-4-neon')).toBeUndefined()
 })
 
+test('agy 1.6 usage: names without a version, and untouched buckets without a reset time', async () => {
+  const live = JSON.stringify({ event: 'command_result', command: { name: 'usage', data: { groups: [
+    { name: 'Gemini Models', description: 'Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen', buckets: [{ window: 'weekly', remaining_fraction: 0.28, reset_time: '2027-01-06T02:44:49Z' }] },
+    { name: 'Claude and GPT models', description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5', buckets: [{ window: 'weekly', remaining_fraction: 1 }, { window: '5h', remaining_fraction: 1 }] },
+    { name: 'Other', buckets: [{ window: 'weekly', remaining_fraction: 0 }] },
+  ] } } })
+  const buckets = parseAgyUsage(live)
+  expect(buckets.map(bucket => bucket.pool)).toEqual(['gemini', 'claude', 'claude'])
+  expect(buckets[0]?.models).toEqual(['gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon'])
+  expect(agyBlockedUntil(buckets, 'claude-sonnet-5-5')).toBeUndefined()
+})
+
 test('split groups and older separate Argon groups follow their membership', async () => {
   const usage = (groups: unknown[]) => JSON.stringify({ event: 'command_result', command: { name: 'usage', data: { groups } } })
   const group = (name: string, models: string, remaining: number) => ({ name, description: `Models within this group: ${models}`, buckets: [{ window: 'weekly', remaining_fraction: remaining, reset_time: '2026-12-01T00:00:00Z' }] })

@@ -112,6 +112,8 @@ def test_report_lists_edited_files_denials_calls_and_cost(home, projects):
         tool_result("t4", "Permission denied by hook policy"),
         tool_use("t5", "edit_file", file_path="/proj/a.py"),  # the same file twice is listed once
         tool_result("t5", "Edited /proj/a.py", cost=0.05),
+        tool_use("t7", "write_file", file_path="/else/x.py"),
+        tool_result("t7", "/else/x.py is outside the project. Blocked by hook policy"),
         tool_use("t6", "read_file", path="/proj/readme.md"),
         tool_result("t6", "# readme"),
     ])
@@ -122,11 +124,12 @@ def test_report_lists_edited_files_denials_calls_and_cost(home, projects):
 
     assert set(report) == {"usd", "files", "denied", "toolCalls"}
     assert report["usd"] == 0.35
-    assert report["toolCalls"] == 6
+    assert report["toolCalls"] == 7
     assert report["files"] == ["/proj/a.py"]
     assert report["denied"] == [
         {"tool": "edit_file", "target": "/proj/.env", "text": "Blocked by permission deny rule: Edit(.env)"},
         {"tool": "shell", "target": "rm -rf /", "text": "Permission denied by hook policy"},
+        {"tool": "write_file", "target": "/else/x.py", "text": "/else/x.py is outside the project. Blocked by hook policy"},
     ]
 
 

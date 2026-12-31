@@ -4,7 +4,7 @@
  */
 import type { EngineInterface } from 'claude-code'
 
-import { headLine, hideFinished, visibleRuns } from './accounts'
+import { coolingLines, headLine, hideFinished, visibleRuns } from './accounts'
 import { EFFORTS, effortModeOf, isEffortMode } from './effort'
 import type { EffortMode } from './effort'
 import { AUTO, ENGINES, engineLabel, engineOf, headModelFor, isAuto, isEngine, isModelFor, parseEngineList, poolOf } from './engines'
@@ -31,7 +31,9 @@ export async function runControl($: EngineInterface, e: Readonly<Record<string, 
 
       const home = await homeOf($)
       const saved = home ? `\nReports: ${home}/.claude/hydra/heads/${await $.session.id()}/<head>.md (hunt Heads: ${home}/.claude/hydra/hunts/${await $.session.id()}/<hunt>/<head>.md)` : ''
-      return { result: `${head} · ${gate.limit} slots\n${listRuns(visibleRuns(await readRuns($)), now, id => controllers.has(id), id => gate.position(id), gate.limit)}${saved}` }
+      const cooling = await coolingLines($, isAuto(hydra) ? poolOf(hydra) : [engineOf(hydra, defaultEngine)]).catch(() => [])
+      const limits = cooling.length > 0 ? `limits now: ${cooling.join('; ')}\n` : ''
+      return { result: `${head} · ${gate.limit} slots\n${limits}${listRuns(visibleRuns(await readRuns($)), now, id => controllers.has(id), id => gate.position(id), gate.limit)}${saved}` }
     }
     if (action === 'stop') {
       const list = await readRuns($)

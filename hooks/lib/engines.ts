@@ -63,6 +63,8 @@ const AGY_ALTERNATES: Record<AgyModel, readonly AgyModel[]> = {
 }
 /** Where Antigravity keeps the sign-in token, relative to the home folder. */
 export const AGY_TOKEN = '.gemini/antigravity-cli/antigravity-oauth-token'
+/** The empty file that tells agy (1.6+) its sign-in is the unified one in the system keyring; without it in `HOME` agy says it is signed out. */
+export const AGY_UNIFIED_MARKER = '.gemini/antigravity-unified-session'
 export const isEngine = (value: unknown): value is Engine => typeof value === 'string' && (ENGINES as readonly string[]).includes(value)
 export const ENGINE_LABEL: Record<Engine, string> = { commandcode: 'Command Code', codebuddy: 'CodeBuddy', codex: 'Codex', agy: 'Antigravity', workbuddy: 'WorkBuddy', opencode: 'OpenCode' }
 /** The executable each engine starts: WorkBuddy Heads run the CodeBuddy CLI. */

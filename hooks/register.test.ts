@@ -750,7 +750,7 @@ test('builds the Codex filesystem profile: writes only in the project and grante
 
 test('builds the Codex command: stdin closed, the profile on the command line, no approvals, a thread to resume', async () => {
   const base = { prompt: '-do it', model: 'gpt-6-luna', effort: 'off', maxTurns: 10, cwd: '/p', addDirs: [], filesystem: '{"/"="read"}' }
-  const prompt = '-do it\nSkills you cannot read are unavailable here; never block on one unless the task names it.'
+  const prompt = '-do it\nEdit files with apply_patch. Skills you cannot read are unavailable here; never block on one unless the task names it.'
   const first = codexArgs(base)
   expect(first.slice(0, 2)).toEqual(['codex', 'exec'])
   expect(first).toContain('--json')
@@ -865,7 +865,7 @@ test('writes the Antigravity permission rules: writes only in the project, reads
   expect(none.permissions.deny).toContain('command(*)')
 
   const shell = agySettings('/p/app', { addDirs: [], shell: true })
-  expect(shell.permissions.allow).toContain('command(*)')
+  expect(shell.permissions.allow.some(rule => rule.startsWith('command'))).toBe(false)
   expect(shell.permissions.deny).toEqual(expect.arrayContaining(AGY_SHELL_DENY))
   expect(AGY_SHELL_DENY).toContain('command(regex:(?:.*[;&|(]\\s*)?git commit.*)')
   expect(AGY_SHELL_DENY).toContain('command(regex:(?:.*[;&|(]\\s*)?sudo.*)')

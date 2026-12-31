@@ -8,7 +8,7 @@ import type { Ending } from '../../types'
 
 import { effortModeOf, headEffort } from '../lib/effort'
 import { agyTokenOf } from '../lib/accounts'
-import { AGY_MODELS, AGY_TOKEN, agyBaseOf, agyCurrentModel, agyModelId, agyPoolOf } from '../lib/engines'
+import { AGY_MODELS, AGY_TOKEN, AGY_UNIFIED_MARKER, agyBaseOf, agyCurrentModel, agyModelId, agyPoolOf } from '../lib/engines'
 import { applyEvent, describeTool, formatReport, relativeTo, tokensText, withOtherWrites } from '../lib/format'
 import type { SessionReport, StreamEvent } from '../lib/format'
 import { createCallCounter, endActivity, exitOf, runRounds } from '../lib/rounds'
@@ -23,7 +23,7 @@ import { homeOf, platformOf } from '../lib/platform'
 import { readMode } from '../lib/state'
 import { caseVariants } from './opencode'
 
-/** Antigravity's tool names as the names Command Code's stream uses, so one live view reads every engine. */
+/** Antigravity's tool names as the names Command Code's stream uses, so one live view reads every engine. agy 1.6 already uses `read_file`, `edit_file` and `write_file`. */
 const AGY_TOOLS: Record<string, string> = {
   run_command: 'shell_command', write_to_file: 'write_file', replace_file_content: 'edit_file', multi_replace_file_content: 'edit_file',
   sed_file: 'edit_file', notebook_edit: 'edit_file', view_file: 'read_file', list_dir: 'read_directory', grep_search: 'grep', find_by_name: 'glob',
@@ -66,7 +66,7 @@ export const newAgyState = (): AgyState => ({ calls: new Map(), denied: [], shel
 
 const agyInput = (name: string, parameters: Record<string, unknown> = {}): Record<string, unknown> => {
   if (name === 'run_command') return { command: String(parameters.CommandLine ?? '') }
-  const path = parameters.TargetFile ?? parameters.AbsolutePath ?? parameters.file_path ?? parameters.path ?? parameters.DirectoryPath ?? parameters.SearchPath ?? parameters.SearchDirectory
+  const path = parameters.Path ?? parameters.TargetFile ?? parameters.AbsolutePath ?? parameters.file_path ?? parameters.path ?? parameters.DirectoryPath ?? parameters.SearchPath ?? parameters.SearchDirectory
   return { ...(path ? { file_path: String(path) } : {}), ...(parameters.Query ? { pattern: String(parameters.Query) } : {}) }
 }
 
@@ -156,8 +156,11 @@ export const AGY_SHELL_DENY = DANGEROUS_SHELL.map(rule => {
  * leave writable. A refused call ends the Head's turn. Rules name paths: a glob or a regex makes the sandbox refuse every command.
  */
 /** System temp folders the sandbox leaves writable, minus any that holds a folder the Head may write to (denying that would lock it out). */
-export const agyTempDeny = (roots: readonly string[], existing: readonly string[]) =>
-  existing.filter(temp => !roots.some(root => isWithin(trimSlash(root), temp)))
+export const agyTempDeny = (roots: readonly string[], existing: readonly string[]) => {
+  // On macOS `/tmp` and `/var/tmp` are links into `/private`: a rule on either name reaches the same folder.
+  const bare = (path: string) => trimSlash(path).replace(/^\/private(?=\/(var\/)?tmp(\/|$))/, '')
+  return existing.filter(temp => !roots.some(root => isWithin(bare(root), bare(temp))))
+}
 
 export const AGY_TEMP_DIRS = ['/tmp', '/var/tmp', '/private/tmp', '/private/var/tmp']
 
@@ -180,8 +183,9 @@ export const agySpellings = (path: string, roots: readonly string[], caseless: b
  * The permission settings one Antigravity Head runs with: it writes only under the project and the folders it may write to
  * (`.git` denied), reads outside them only the `addDirs`, reads none of `envFiles` or the paths `.hydraignore` names (whose
  * `.hydraignore` stays read-only), reads no credential folder (its own `Library` folder, which links to the keychain, included),
- * and has a shell (inside the terminal sandbox, minus the dangerous commands) only when asked: with no shell the command tool
- * is denied outright, because headless agy's Auto mode approves any call no rule names. `tempDirs` are system temp folders
+ * and has a shell (inside the terminal sandbox, minus the dangerous commands) only when asked, else the command tool is denied
+ * outright. `accept-edits` with `proceed-in-sandbox` is what keeps a shell in the sandbox: a call that would leave it
+ * (`BypassSandbox`, `run_workflow`) asks, which a headless run refuses; a `command(*)` allow or Auto mode approves it. `tempDirs` are system temp folders
  * the sandbox would leave writable. Rules name paths (a glob or a regex makes the sandbox refuse every command) and match one
  * spelling, so on a `caseless` disk each path inside a root is denied in every letter case. `headHome` is the Head's own `HOME`,
  * whose `Library` folder links to the keychain: it is denied too. A refused call ends the Head's turn.
@@ -193,8 +197,10 @@ export const agySettings = (cwd: string, head: HeadNeeds, home = '', envFiles: r
   const rules = (action: string, path: string) => agySpellings(path, roots, caseless).map(spelling => `${action}(${spelling})`)
   const guarded = head.guarded ?? NO_GUARD
   return {
+    agentMode: 'accept-edits',
+    toolPermission: 'proceed-in-sandbox',
     permissions: {
-      allow: [...own.map(root => `write_file(${root}/)`), ...extra.map(dir => `read_file(${dir}/)`), ...(head.shell ? ['command(*)'] : [])],
+      allow: [...own.map(root => `write_file(${root}/)`), ...extra.map(dir => `read_file(${dir}/)`)],
       deny: [
         ...own.flatMap(root => rules('write_file', `${root}/.git/`)),
         ...roots.flatMap(root => rules('read_file', `${root}/.git/`)),
@@ -271,6 +277,17 @@ export const agyShellLine = (commands: readonly string[]) =>
   commands.length === 0 ? ''
     : `shell: ${commands.length} command${commands.length === 1 ? '' : 's'}: ${commands.map(command => command.replace(/\s+/g, ' ').trim().slice(0, 80)).join('; ')}`
 
+const AGY_FILES_LISTED = 300
+
+/** The project's files for a Head without a shell, since agy 1.6 has no tool that lists or searches folders; empty outside a repository. */
+export async function agyFilesNote($: EngineInterface, cwd: string): Promise<string> {
+  const ran = await $.process.run(['git', '-C', cwd, 'ls-files', '--cached', '--others', '--exclude-standard', '--deduplicate'], { timeoutMs: 10_000 }).catch(() => undefined)
+  const files = ran?.exitCode === 0 ? ran.stdout.split('\n').map(line => line.trim()).filter(Boolean) : []
+  if (files.length === 0) return ''
+  const more = files.length > AGY_FILES_LISTED ? `\n(and ${files.length - AGY_FILES_LISTED} more)` : ''
+  return `Files in the project, relative to ${cwd}:\n${files.slice(0, AGY_FILES_LISTED).join('\n')}${more}`
+}
+
 /** One line naming up to 30 untracked files under `cwd`, so a Head knows its file search may miss them; empty outside a repository. */
 export async function agyUntrackedNote($: EngineInterface, cwd: string): Promise<string> {
   const ran = await $.process.run(['git', '-C', cwd, 'ls-files', '--others', '--exclude-standard'], { timeoutMs: 10_000 }).catch(() => undefined)
@@ -290,6 +307,9 @@ export async function agyUntrackedNote($: EngineInterface, cwd: string): Promise
 export const failureReason = (state: Pick<AgyState, 'status' | 'finalText'>) =>
   state.status && state.status !== 'SUCCESS' && state.finalText.length <= 400 ? state.finalText : ''
 
+/** Below this fraction a bucket counts as spent: a Head would stop within a turn or two. */
+const AGY_SPENT = 0.01
+
 /** One of Antigravity's quota buckets as `agy -p /usage` reports it, under Hydra's pool name. */
 export type AgyBucket = { pool: string; window: string; remaining: number; resetAt: number; models?: string[]; group?: string }
 
@@ -305,7 +325,7 @@ export const agyLivePool = (buckets: readonly AgyBucket[], model: string): strin
   return agyPoolOf(model)
 }
 
-/** The buckets in `agy -p /usage --output-format stream-json`; none when the output is not that. */
+/** The buckets in `agy -p /usage --output-format stream-json`; none when the output is not that. An untouched bucket has no reset time (`resetAt` is NaN). */
 export const parseAgyUsage = (stdout: string): AgyBucket[] => {
   for (const line of stdout.split('\n')) {
     let row: { event?: string; command?: { name?: string; data?: { groups?: { name?: string; description?: string; buckets?: { window?: string; disabled?: boolean; remaining_fraction?: number; reset_time?: string }[] }[] } } }
@@ -318,15 +338,14 @@ export const parseAgyUsage = (stdout: string): AgyBucket[] => {
     return (row.command.data?.groups ?? []).flatMap(group => {
       const pool = agyGroupPool(group.name ?? '')
       const names = (group.description?.match(/models within this group:\s*(.*)/i)?.[1] ?? '').split(',').map(name => name.toLowerCase().replace(/[^a-z0-9]/g, ''))
-      const models = Object.keys(AGY_MODELS).filter(model => names.includes(model.replace(/[^a-z0-9]/g, '')))
+      // agy 1.6 drops the version from Gemini names ("Gemini Neon").
+      const models = Object.keys(AGY_MODELS).map(model => ({ model, name: model.replace(/[^a-z0-9]/g, '') }))
+        .filter(({ name }) => names.includes(name) || names.includes(name.replace(/^gemini4/, 'gemini'))).map(({ model }) => model)
       return pool ? (group.buckets ?? []).filter(bucket => !bucket.disabled).map(bucket => ({ pool, group: group.name ?? '', models, window: bucket.window ?? '', remaining: Number(bucket.remaining_fraction ?? 1), resetAt: Date.parse(bucket.reset_time ?? '') })) : []
-    }).filter(bucket => Number.isFinite(bucket.remaining) && Number.isFinite(bucket.resetAt))
+    }).filter(bucket => Number.isFinite(bucket.remaining) && (Number.isFinite(bucket.resetAt) || bucket.remaining >= AGY_SPENT))
   }
   return []
 }
-
-/** Below this fraction a bucket counts as spent: a Head would stop within a turn or two. */
-const AGY_SPENT = 0.01
 
 /**
  * When `model` can run again, using its reported group or its static pool when membership is unavailable.
@@ -337,7 +356,12 @@ export const agyBlockedUntil = (buckets: readonly AgyBucket[], model: string): n
   const pool = agyLivePool(buckets, model)
   const own = buckets.filter(bucket => listed ? bucket.group === listed.group : bucket.pool === pool)
   const mine = own.length > 0 || pool !== 'argon' ? own : buckets.filter(bucket => bucket.pool === 'gemini')
-  const spent = mine.filter(bucket => bucket.remaining < AGY_SPENT)
+  return agyPoolBlockedUntil(mine)
+}
+
+/** When every one of a pool's `buckets` has quota again; undefined when none is spent. */
+export const agyPoolBlockedUntil = (buckets: readonly AgyBucket[]): number | undefined => {
+  const spent = buckets.filter(bucket => bucket.remaining < AGY_SPENT)
   return spent.length > 0 ? Math.max(...spent.map(bucket => bucket.resetAt)) : undefined
 }
 
@@ -443,8 +467,9 @@ async function findEnvFiles($: EngineInterface, roots: readonly string[]): Promi
 /**
  * Makes this Head's `HOME`: its own `settings.json` (the permission rules) and its sign-in, under Hydra's folder in `~/.claude`,
  * owner-only. The sign-in is the account's token file, or the person's own; an agy that keeps it in the macOS keychain instead
- * gets a link to the keychain (`Library/Keychains`), which the rules deny the model's tools. Elsewhere (Linux) agy finds its
- * keyring sign-in itself, and a missing one fails the first round as `AGY_NOT_SIGNED_IN`. Removed when the Head ends.
+ * gets a link to the keychain (`Library/Keychains`), which the rules deny the model's tools, and the unified sign-in's marker
+ * when the person has one. Elsewhere (Linux) agy finds its keyring sign-in itself, and a missing one fails the first round as
+ * `AGY_NOT_SIGNED_IN`. Removed when the Head ends.
  * Returns the folder.
  */
 export async function writeAgyHome($: EngineInterface, cwd: string, id: string, needs: HeadNeeds, tokenDir?: string): Promise<string> {
@@ -453,12 +478,18 @@ export async function writeAgyHome($: EngineInterface, cwd: string, id: string, 
   const config = `${dir}/.gemini/antigravity-cli`
   await $.process.run(['/bin/mkdir', '-p', config])
   await $.process.run(['/bin/chmod', '700', dir, `${dir}/.gemini`, config])
-  const token = `${real}/${AGY_TOKEN}`
   if (tokenDir) await $.process.run(['/bin/cp', '-p', agyTokenOf(tokenDir), `${config}/antigravity-oauth-token`])
-  else if (await $.fs.exists(token).catch(() => false)) await $.process.run(['/bin/cp', '-p', token, `${config}/antigravity-oauth-token`])
-  else if ((await platformOf($)) === 'darwin') {
-    await $.process.run(['/bin/mkdir', '-p', `${dir}/Library`])
-    await $.process.run(['/bin/ln', '-s', `${real}/Library/Keychains`, `${dir}/Library/Keychains`])
+  else {
+    const has = (path: string) => $.fs.exists(`${real}/${path}`).catch(() => false)
+    const isUnified = await has(AGY_UNIFIED_MARKER)
+    const hasToken = await has(AGY_TOKEN)
+    if (isUnified) await $.process.run(['/bin/cp', '-p', `${real}/${AGY_UNIFIED_MARKER}`, `${dir}/${AGY_UNIFIED_MARKER}`])
+    if (hasToken) await $.process.run(['/bin/cp', '-p', `${real}/${AGY_TOKEN}`, `${config}/antigravity-oauth-token`])
+    // A unified sign-in is read from the keychain only, so an old token file beside it does not replace the link.
+    if ((isUnified || !hasToken) && (await platformOf($)) === 'darwin') {
+      await $.process.run(['/bin/mkdir', '-p', `${dir}/Library`])
+      await $.process.run(['/bin/ln', '-s', `${real}/Library/Keychains`, `${dir}/Library/Keychains`])
+    }
   }
   await writeAgySettings($, dir, cwd, needs)
   return dir
@@ -531,8 +562,8 @@ async function runAgyRounds($: EngineInterface, head: AgyHead, home: string, out
   const addDirs = union(head.addDirs, head.writeDirs)
   // Read each round, so a /hydra effort change reaches a running Head at its next round.
   const effortNow = async () => headEffort(effortModeOf(await readMode($)), head.effort)
-  const untracked = await agyUntrackedNote($, cwd)
-  const task = [!head.shell ? 'You have no shell. List folders with list_dir and search with find_by_name, grep_search or codebase_search; open files with view_file.' : '', untracked, brief].filter(Boolean).join('\n\n')
+  const listing = head.shell ? await agyUntrackedNote($, cwd) : await agyFilesNote($, cwd)
+  const task = [!head.shell ? 'You have no shell (run_command and run_workflow are refused, and a refused call can end your turn). Open files by path with your file tools.' : '', listing, brief].filter(Boolean).join('\n\n')
 
   const startedAt = await $.clock.now()
   await snapshotChangedFiles($, id, [cwd, ...head.writeDirs])
