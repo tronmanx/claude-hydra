@@ -5,7 +5,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 
-import { CHECK_FIX_ROUNDS, CHECK_MAX_MINUTES, checkHead, checkMinutesOf, checkTail, checkedEdits, outcomeOf, raisedEffort, runCheck, withSummary } from './lib/check'
+import { CHECK_FIX_ROUNDS, CHECK_MAX_MINUTES, checkHead, checkMinutesOf, checkScript, checkWarning, namesFile, checkTail, checkedEdits, outcomeOf, raisedEffort, runCheck, withSummary } from './lib/check'
 import type { CheckOutcome } from './lib/check'
 import { formatReport, reportContext, reportNotice } from './lib/format'
 import { resetPlatform } from './lib/platform'
@@ -219,4 +219,50 @@ test('fix rounds repeat task rules and flag files outside the named files', asyn
   expect(calls[1]?.note).toContain('HEAD BLOCKED')
   expect(checked.result.text).toContain('⚠ the fix round changed files outside `files`: b.ts')
   expect(checked.result.text.indexOf('⚠ the fix round')).toBeLessThan(checked.result.text.indexOf('--- head report ---'))
+})
+
+test('a failure in a file another Head is editing waits for that Head and runs the check again', async () => {
+  const calls: unknown[] = []
+  const base = steps([{ text: report(['/p/a.kt']), isDone: true, files: ['/p/a.kt'] }], [failed('NameError in qa.py'), passed], calls)
+  const { result, outcome } = await checkHead({ ...base, files: ['a.kt'], othersFiles: async output => (output.includes('qa.py') ? ['qa.py'] : []), waitForOthers: async () => 60_000 })
+  expect(outcome?.kind).toBe('passed')
+  expect(calls).toEqual([undefined])
+  expect(result.text).not.toContain('tries')
+})
+
+test('a failure only in another Head\'s file spends no fix round, and one in its own file still does', async () => {
+  const calls: unknown[] = []
+  const work = { text: report(['/p/a.kt']), isDone: true, files: ['/p/a.kt'] }
+  const others = { files: ['a.kt'], othersFiles: async (output: string) => (output.includes('qa.py') ? ['qa.py'] : []), waitForOthers: async () => 0 }
+  const one = await checkHead({ ...steps([work], [failed('NameError in qa.py')], calls), ...others })
+  expect(one.outcome).toMatchObject({ kind: 'unknown', reason: 'it fails in files given to another Head (qa.py)' })
+  expect(calls).toEqual([undefined])
+  const two = await checkHead({ ...steps([work, work], [failed('error at src/a.kt:3, used by qa.py'), passed], calls), ...others })
+  expect(two.outcome?.kind).toBe('passed')
+  expect(calls.length).toBe(3)
+})
+
+test('a fix round is blamed only for files the Head itself wrote', async () => {
+  const work = (files: string[]) => ({ text: report(files), isDone: true, files })
+  const touched = [['a.kt'], ['a.kt', 'own.kt']]
+  const { result } = await checkHead({ ...steps([work(['/p/a.kt']), work(['/p/a.kt', '/p/lead.kt', '/p/own.kt'])], [failed(), passed]), files: ['a.kt'], written: async () => touched.shift() ?? ['a.kt', 'own.kt'] })
+  expect(result.text).toContain('changed files outside `files`: own.kt')
+  expect(result.text).not.toContain('`files`: lead.kt')
+})
+
+test('a check that ends in a pipe keeps the exit code, or says that it hides one', () => {
+  expect(checkScript('npm test 2>&1 | tail -40')).toMatch(/set -o pipefail;.*\nnpm test 2>&1 \| tail -40$/)
+  for (const check of ['npm test', 'a | grep x | tail -3', 'set -o pipefail; a | tail -3', 'a || b']) expect(checkScript(check)).toBe(check)
+  expect(checkWarning('npm test | head -5')).toContain('`head`')
+  expect(checkWarning('a | tail -5 && b')).toContain('`tail`')
+  // Windows runs the check through cmd, which has no pipefail.
+  expect(checkWarning('npm test | tail -5', true)).toContain('`tail`')
+  for (const check of ['npm test', 'npm test | tail -5', 'a || b']) expect(checkWarning(check)).toBeUndefined()
+})
+
+test('finds a file in a check\'s output by path or by its whole name', () => {
+  expect(namesFile('src/api/project.rs:3: error', 'src/api/project.rs')).toBe(true)
+  expect(namesFile('error in project.rs:3', 'src/api/project.rs')).toBe(true)
+  expect(namesFile('error in my-project.rs', 'src/api/project.rs')).toBe(false)
+  expect(namesFile('the api failed', 'src/api')).toBe(false)
 })

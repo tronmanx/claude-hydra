@@ -5,6 +5,7 @@
 import type { Ending } from '../../types'
 import { HANDOFF_MS, HANDOFF_TURNS, SHELL_MARK, MAX_ROUNDS, STALL_ROUNDS, START_RETRIES, continuePrompt, endMark, followUpPrompt, handoffPrompt, headRules, isResumable, nudgePrompt } from './runtime'
 import type { Round } from './runtime'
+import { schemaPart } from './schema'
 
 export type RoundSpec = { prompt: string; maxTurns: number; resume?: string; isHandoff?: boolean }
 export type RanRound = Round & { effort?: string }
@@ -43,6 +44,12 @@ export type RoundsResult = {
   ending: Ending
   /** Which limit a `capped` Head ran into. */
   cap?: 'turn' | 'round'
+}
+
+/** A long session may have dropped the answer format: a handoff with JSON in the right shape is still a usable result. */
+const handoffFormat = (task: string) => {
+  const format = schemaPart(task)
+  return format ? `\n\nPut what you have so far in the JSON too, in exactly this shape; leave what you did not reach empty.${format}` : ''
 }
 
 const isSuccess = (round: RanRound) => round.code === 0 && round.subtype === 'success'
@@ -120,7 +127,7 @@ export async function runRounds(steps: RoundsSteps): Promise<RoundsResult> {
     const graceStop = new AbortController()
     void Promise.resolve(steps.sleep(HANDOFF_MS, graceStop.signal)).then(() => grace.abort(), () => undefined)
     await steps.onStep?.('writing a handoff')
-    const handoff = await steps.runRound({ prompt: handoffPrompt(ending === 'timeout' ? 'time' : cap ?? 'turn'), maxTurns: HANDOFF_TURNS, resume: sessionId, isHandoff: true }, grace.signal)
+    const handoff = await steps.runRound({ prompt: handoffPrompt(ending === 'timeout' ? 'time' : cap ?? 'turn') + handoffFormat(task), maxTurns: HANDOFF_TURNS, resume: sessionId, isHandoff: true }, grace.signal)
     graceStop.abort()
     rounds++
     if (handoff.finalText.trim()) {

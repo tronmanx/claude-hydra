@@ -150,6 +150,8 @@ def session_report(session_id, since_ms=0.0):
                     text = result_text(block.get("content"))
                     lower = text.lower().strip()
                     failure = block.get("is_error") is True or lower.startswith(("error", "permission denied", "requires permissions", "denied by", "not allowed", "blocked by", "deny rule", "outside workspace"))
+                    # A write the guard refused comes back with its reason first, and no error flag.
+                    failure = failure or (name in EDIT_TOOLS and "blocked by hook policy" in lower[-120:])
                     if failure and any(mark in lower for mark in DENIAL_MARKS):
                         denied.append({"tool": name, "target": target, "text": text[:200]})
                     elif not failure and name in EDIT_TOOLS and edit and edit not in files:

@@ -1,5 +1,45 @@
 # Changelog
 
+## 2.9.0 — 2026-12-31
+Antigravity 1.6 support, a sandbox fix, and the problems logged since 2.7.0. 2.8.1 was never published as a release, so this one also brings its Windows fixes.
+
+**Security**
+- **Fixed: an Antigravity Head with `shell: true` could leave its sandbox and write outside the project.** agy 1.6 can run a command outside the terminal sandbox (`BypassSandbox`) or through `run_workflow`, and Hydra's `command(*)` rule approved both. Heads now run with `accept-edits` and `proceed-in-sandbox` and no rule that allows commands, so such a call is refused.
+
+**Antigravity**
+- **Fixed: a signed-in agy 1.6 was reported as not signed in, and its Heads could not start.** Its new sign-in leaves a marker file that Hydra neither looked for nor gave to its Heads. Preflight now also asks `agy login --status` where agy has it.
+- Edited files are reported again (agy 1.6 renamed its file tools and their path parameter).
+- The usage page of agy 1.6 is read again, and a stored limit that a live reading disproves is dropped, so Heads are no longer kept off a pool with quota left.
+- A Head without a shell gets a list of the project's files, since agy 1.6 has no tool that lists or searches folders.
+- A project inside `/private/tmp` can be edited: the rule for `/tmp` no longer locks it out.
+
+**Codex**
+- **Fixed on macOS: a Head could not delete or rename any folder in the project, so `cargo build`, `rm -r` and similar failed.** The `.env` rules are now one per file instead of a pattern. Templates such as `.env.example` can be read.
+- A dropped connection is resumed once after 15 s, then falls back to another engine.
+- Heads can read Hydra's own hunt and Head reports named in `addDirs`, and Python installed by uv.
+- Reports show cached tokens. Heads are told to edit with `apply_patch`.
+
+**Reports**
+- A file named in `files` counts as the Head's edit however it was written, unless the check wrote it or another Head was given it too; then the report says so.
+- Uncommitted edits by someone else are no longer blamed on the Head; a blocked write or a removed scratch file is no longer listed as an edit; a file committed during the run is not reported as reverted.
+- A finished Head whose own notes say the job is incomplete gets a `⚠ the Head says:` line.
+- A Head that was stopped has 5 s to hand in its report and cost.
+- `control list` shows each Head's engine, model, tokens, how long since its last tool call, and the limits in force.
+
+**Checks**
+- A check that ends in `| tail` keeps the exit code of the command before it; one that ends in `head`, `grep` and similar gets a warning.
+- A check that fails while other Heads edit the same folder waits for them and runs again. When it fails only in files given to another Head it ends `? UNKNOWN` and spends no fix round.
+
+**Hunts**
+- A refuter gets time and turns to match the size of the result, and one that did not finish gives no verdict.
+- Blocks show the reason of an unknown check, named files that were not changed, JSON retries, items left unread and sources that lead nowhere, and keep the first report when a fix round replaced it.
+- A brief that names a path outside every Head's folders is refused once; sending the same hunt again starts it.
+- The handoff of a Head that ran out of turns or time keeps the schema.
+
+**Routing**
+- `Not authenticated … run "cmd login"` counts as signed out and falls back. A project inside a sign-in folder (`~/.gemini/…`) goes to Codex, the only engine that can work there. A reading job with a `schema` falls back to Command Code last.
+- `cwd` defaults to the session's folder when the project root is the home folder.
+
 ## 2.8.1 — 2026-12-13
 Windows fixes for Command Code Heads, and the check time limit put back to what the host allows.
 - Fixed: on native Windows, every Command Code Head failed to start because Hydra could not write `.commandcode/settings.local.json` (#33). The inline Python scripts that replace and remove files had a line break in them, and the `py` launcher can be started through `cmd.exe`, which cannot pass a line end in an argument. Both scripts are now one line, like the path script that already worked.

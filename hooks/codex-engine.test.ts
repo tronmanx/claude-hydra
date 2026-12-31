@@ -5,7 +5,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 
-import { codexArgs, codexEffort, codexFilesystem, codexTouched, foldCodexRow, newCodexState } from './engines/codex'
+import { codexArgs, codexEffort, codexEnvFiles, codexFilesystem, codexTouched, foldCodexRow, newCodexState } from './engines/codex'
 import { commandOf, resetPlatform } from './lib/platform'
 
 test('limits Codex effort to supported levels', () => {
@@ -84,5 +84,30 @@ test('finds the newest packaged Codex when PATH fails and caches it', async () =
   const count = calls.length
   expect(await commandOf($, 'codex')).toEqual([newest])
   expect(calls.length).toBe(count)
+  resetPlatform()
+})
+
+test("Hydra's own hunt reports stay readable to a Codex Head, and nothing else under ~/.claude does", () => {
+  const profile = codexFilesystem('/home/me/app', { addDirs: ['/home/me/.claude/hydra/hunts/s1', '/home/me/.claude/projects'], writeDirs: [], shell: true }, '/home/me')
+  expect(profile).toContain('"/home/me/.claude/hydra/hunts/s1"="read"')
+  expect(profile).toContain('"/home/me/.claude"="none"')
+  expect(profile).not.toContain('.claude/projects')
+})
+
+test('closes each .env file by its own path, so folders can still be deleted and renamed', () => {
+  const profile = codexFilesystem('/p/app', { addDirs: ['/p/brief'], writeDirs: [], shell: true }, '/home/me', [], '', [], ['/p/app/sub/.env.local', '/elsewhere/.env'])
+  for (const file of ['/p/app/.env', '/p/app/.env.local', '/p/brief/.env', '/p/app/sub/.env.local']) expect(profile).toContain(`"${file}"="none"`)
+  expect(profile).not.toContain('**')
+  expect(profile).not.toContain('glob_scan_max_depth')
+  expect(profile).not.toContain('/elsewhere')
+})
+
+test('keeps the .env globs where the search is not complete or not needed', async () => {
+  const engine = (os: string, exitCode: number, stdout: string) => ({ env: { get: async () => '' }, process: { run: async (argv: string[]) => (argv[0] === 'uname' ? { exitCode: 0, stdout: os, stderr: '' } : { exitCode, stdout, stderr: '' }) } }) as unknown as EngineInterface
+  const cases: [string, number, string, string[] | undefined][] = [['Darwin', 0, '/p/.env\n', ['/p/.env']], ['Darwin', 1, '/p/.env\n', undefined], ['Linux', 0, '/p/.env\n', undefined], ['Darwin', 0, '/p/.env\n'.repeat(201), undefined]]
+  for (const [os, code, out, expected] of cases) {
+    resetPlatform()
+    expect(await codexEnvFiles(engine(os, code, out), ['/p'])).toEqual(expected)
+  }
   resetPlatform()
 })

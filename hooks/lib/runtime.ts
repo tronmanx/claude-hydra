@@ -5,15 +5,15 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { Ending, HeadRun, HeadsUsage, LeadWindow } from '../../types'
-import { AGY_TOKEN, DEFAULT_ENGINE, ENGINE_BIN, ENGINE_LABEL, engineOf, isAuto, poolOf } from './engines'
+import { DEFAULT_ENGINE, ENGINE_BIN, ENGINE_LABEL, engineOf, isAuto, poolOf } from './engines'
 import type { Engine, Routing } from './engines'
 import type { EngineBound } from './accounts'
 import type { Schema } from './schema'
 import { AGY_NO_SPEND, AUTO_NO_SPEND, CODEBUDDY_NO_SPEND, CODEX_NO_SPEND, OPENCODE_NO_SPEND, WORKBUDDY_NO_SPEND, WARN_AT, canonical, formatReport, leadLabel, overlappingHeads, parseDiffStat, relativeTo, resetsIn, statusMark, stopRuns } from './format'
 import { lookOf, rowLine } from './look'
-import { WORKBUDDY_LOGIN, engineChecks } from './checks'
+import { WORKBUDDY_LOGIN, agySignedIn, engineChecks } from './checks'
 import { AUTO_CONSENT_QUESTION, CHECK_CONSENT_QUESTION, CHECK_CONSENT_YES, CONSENT_QUESTION, CONSENT_YES } from './policy'
-import { isWithin, secretDirRefusal, union } from './safety'
+import { homeHeadRefusal, isWithin, secretDirRefusal, union } from './safety'
 import { canRun, commandOf, homeOf, platformOf, pythonOf, realPaths as platformRealPaths, runScript, toSlashes } from './platform'
 import { readMode, readRuns, readWarned, updateHeads, updateLead, updateRuns, updateWarned } from './state'
 
@@ -130,8 +130,10 @@ export async function preflight($: EngineInterface, engine: Engine = DEFAULT_ENG
   if (engine === 'codex' && problems.length === 0 && !(await canRun($, 'codex', ['login', 'status']))) {
     problems.push('Codex is not signed in. Run `codex login` in a terminal (`codex login --device-auth` on a remote machine), then try again.')
   }
-  if (engine === 'agy' && problems.length === 0 && !(home && (await $.fs.exists(`${home}/${AGY_TOKEN}`).catch(() => false)))) {
-    // A newer agy keeps the sign-in in the system keyring, where nothing on disk says whether it is there: a Head may still start.
+  const agySignIn = engine === 'agy' && problems.length === 0 ? await agySignedIn($, home) : true
+  if (agySignIn === false) problems.push('Antigravity is not signed in. Run `agy` once in a terminal (choose Google OAuth), then try again.')
+  if (agySignIn === undefined) {
+    // An older agy keeps the sign-in in the system keyring and has no command to check it: a Head may still start.
     const keyring = (await platformOf($)) === 'darwin' ? 'the macOS keychain' : 'the system keyring'
     warnings.push(`Antigravity keeps its sign-in in ${keyring} here, so Hydra cannot check it before a Head starts. If a Head stops with "not signed in", run \`agy\` once in a terminal.`)
   }
@@ -244,7 +246,21 @@ export async function storeLead($: EngineInterface, windows: readonly LeadWindow
 }
 
 export async function setRun($: EngineInterface, id: string, change: Partial<HeadRun> | ((run: HeadRun) => Partial<HeadRun>)) {
-  await updateRuns($, list => list.map(run => (run.id === id ? { ...run, ...(typeof change === 'function' ? change(run) : change) } : run)))
+  const now = await $.clock.now()
+  await updateRuns($, list => list.map(run => {
+    if (run.id !== id) return run
+    const changed = typeof change === 'function' ? change(run) : change
+    return { ...run, ...changed, ...(changed.steps ? { lastStepAt: now } : {}) }
+  }))
+}
+
+/** The folder a Head runs in when the Lead names none: the session's project, or where the Lead has moved to when that is the home folder. */
+export async function projectRoot($: EngineInterface): Promise<string> {
+  const root = await $.session.root()
+  const home = await homeOf($).catch(() => '')
+  if (!home || !homeHeadRefusal(root, home)) return root
+  const cwd = await $.session.cwd().catch(() => root)
+  return homeHeadRefusal(cwd, home) ? root : cwd
 }
 
 export const HEAD_RULES = `
@@ -374,6 +390,8 @@ export type HeadResult = {
   text: string
   fullText?: string
   isDone: boolean
+  /** The report of the first round, when fix rounds followed it. */
+  earlierText?: string
   /** What the CLI itself reported as the reason a Head stopped (its error output), not the model's report: the only text `isQuotaFailure` reads. */
   failure?: string
   /** The files the Head edited, as the engine saw them. */

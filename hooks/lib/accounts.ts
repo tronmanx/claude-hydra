@@ -7,8 +7,9 @@ import type { EngineInterface } from 'claude-code'
 import type { HeadRun, HydraMode } from '../../types'
 import { AGY_MODELS, AGY_POOL_LABEL, AGY_TOKEN, ENGINES, ENGINE_LABEL, WORKBUDDY_PRODUCT, engineLabel, isAuto, isEngine, usagePoolOf } from './engines'
 import type { AgyPool, Engine } from './engines'
-import { agyBlockedUntil, readAgyUsage } from '../engines/agy'
-import { opencodeCheckInit, opencodeProviders } from './checks'
+import { agyBlockedUntil, agyPoolBlockedUntil, readAgyUsage } from '../engines/agy'
+import type { AgyBucket } from '../engines/agy'
+import { agySignedIn, opencodeCheckInit, opencodeProviders } from './checks'
 import { relativeTo } from './format'
 import { commandOf, homeOf, platformOf } from './platform'
 import type { Platform } from './platform'
@@ -92,16 +93,6 @@ async function buddySignedIn($: EngineInterface, dir?: string): Promise<boolean 
   const entries = await $.fs.list(dir).catch(() => [])
   if (entries.some(entry => entry.name === '.credentials.json')) return true
   return entries.some(entry => entry.name !== '.keep') ? undefined : false
-}
-
-/**
- * Whether an Antigravity account has a sign-in: an extra account's own token file, or the person's. A newer agy keeps the
- * person's sign-in in the system keyring instead (the macOS keychain, the Secret Service on Linux), which Hydra does not read.
- */
-async function agySignedIn($: EngineInterface, home: string, dir?: string): Promise<boolean | undefined> {
-  const path = dir ? agyTokenOf(dir) : `${home}/${AGY_TOKEN}`
-  if (await $.fs.exists(path).catch(() => false)) return true
-  return dir ? false : undefined
 }
 
 /**
@@ -203,6 +194,7 @@ export const isQuotaFailure = (text: string | undefined) => !!text && QUOTA_WORD
 
 const SIGNED_OUT_WORDING = [
   /not (?:signed|logged) in/i, /authentication (?:failed|required)/i, /\bunauthori[sz]ed\b/i, /\b401\b/, /please (?:log ?in|sign in)/i,
+  /not authenticated/i, /\brun\b[^\n]{0,20}\blogin\b/i,
   /login required/i, /invalid (?:api[\s_-]?key|token|credentials?)/i, /(?:token|session|credentials?) (?:has )?expired/i,
 ]
 
@@ -216,6 +208,9 @@ const MODEL_GONE_WORDING = [
 
 /** Whether a CLI's failure output says the model itself cannot run (unknown, retired, not on this plan): another model may. */
 export const isModelUnavailable = (text: string | undefined) => !!text && !isQuotaFailure(text) && MODEL_GONE_WORDING.some(pattern => pattern.test(text))
+
+/** Whether the engine's server dropped the connection until the CLI gave up: a fault of the engine, not of the task. */
+export const isConnectionLost = (text: string | undefined) => !!text && /stream disconnected|websocket closed by server|Reconnecting\.{3} (\d+)\/\1\b/i.test(text)
 
 /** Why a Head's engine, not its task, stopped it: another account, model or engine may run it. */
 export type EngineBound = 'quota' | 'signed out' | 'unavailable'
@@ -479,14 +474,30 @@ export async function recordUnavailable($: EngineInterface, engine: Engine, mode
 const AGY_POOL_MODEL: Record<string, string> = Object.fromEntries(Object.entries(AGY_MODELS).map(([model, spec]) => [spec.pool, model]))
 
 /**
- * Reads each Antigravity account's quota (which costs none) and records a cooldown for every bucket already spent, as a
- * Head's pick does. Other engines have no free probe; a failed read is ignored, so this never throws.
+ * Drops the Antigravity limits a live quota reading disproves (the person switched accounts, or the quota was refilled).
+ * A cooldown within the default length is left to lapse: it may come from a refusal the quota page does not show.
+ */
+export async function clearDisprovedLimits($: EngineInterface, id: string, buckets: readonly AgyBucket[]) {
+  const now = await $.clock.now()
+  const isFree = (pool: string) => {
+    const mine = buckets.filter(bucket => bucket.pool === pool)
+    return mine.length > 0 && agyPoolBlockedUntil(mine) === undefined
+  }
+  const cooldowns = await readCooldowns($)
+  const kept = Object.entries(cooldowns).filter(([key, until]) => !(key.startsWith(`${id}#`) && until - now > COOLDOWN_DEFAULT_MS && isFree(key.slice(id.length + 1))))
+  if (kept.length < Object.keys(cooldowns).length) await $.store.set(COOLDOWNS_KEY, Object.fromEntries(kept))
+}
+
+/**
+ * Reads each Antigravity account's quota (which costs none), drops the limits it disproves and records a cooldown for every
+ * bucket already spent, as a Head's pick does. Other engines have no free probe; a failed read is ignored, so this never throws.
  */
 export async function refreshLimits($: EngineInterface, engines: readonly Engine[]) {
   if (!engines.includes('agy')) return
   try {
     for (const account of await accountsOf($, 'agy')) {
       const buckets = await readAgyUsage($, account.dir)
+      await clearDisprovedLimits($, accountId(account), buckets)
       for (const pool of new Set(buckets.map(bucket => bucket.pool))) {
         const model = AGY_POOL_MODEL[pool]
         const until = model ? agyBlockedUntil(buckets, model) : undefined
@@ -639,7 +650,7 @@ export async function rotateAccounts<R extends Ran>(steps: Rotation<R>): Promise
     }
     if (!isQuotaFailure(last.failure)) {
       trail.push({ id: name })
-      return withTrail(last, undefined, isModelUnavailable(last.failure) ? 'unavailable' : undefined)
+      return withTrail(last, undefined, isModelUnavailable(last.failure) || isConnectionLost(last.failure) ? 'unavailable' : undefined)
     }
     const until = cooldownFrom(last.failure ?? '', await steps.now())
     await steps.cooled(cooldownKey(name, steps.pool), until)
@@ -718,6 +729,8 @@ export async function coolingLines($: EngineInterface, engines: readonly Engine[
       if (!key.startsWith(`${engine}/`) || until > now || now - until < LAPSED_GRACE_MS || now - until > LAPSED_NOTICE_MS) continue
       if (isCleared(engine, key, until)) continue
       const { pool } = splitCooldownKey(key)
+      // Antigravity's limits always name a pool: a mark on the whole account was a failed sign-in, not a limit.
+      if (engine === 'agy' && pool === undefined) continue
       lines.push(`${engine}${pool ? ` ${poolLabel(pool)}` : ''}: was at its limit until ${untilText(until, now)} (not confirmed free since)`)
     }
   }

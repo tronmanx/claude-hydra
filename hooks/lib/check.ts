@@ -21,7 +21,7 @@ const FAILURE_LINES = 20
 const FAILURE_LINE = /\b(fail(ed|ure)?|error|panic)\b|✗|\bFAIL\b/i
 
 export type CheckOutcome =
-  | { kind: 'passed'; seconds: number }
+  | { kind: 'passed'; seconds: number; isWindows?: boolean }
   | { kind: 'failed'; exitCode: number; tail: string; seconds: number }
   /** The check did not get to judge the code: it could not start, timed out or its command was not found. Never retried. */
   | { kind: 'unknown'; reason: string; tail: string }
@@ -55,6 +55,25 @@ export const outcomeOf = (ran: { exitCode: number; stdout: string; stderr: strin
 export const checkMinutesOf = (value: unknown) =>
   typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.min(value, CHECK_MAX_MINUTES) : CHECK_DEFAULT_MINUTES
 
+/** Commands that read their whole input, so `pipefail` cannot turn a passing check into a broken pipe. */
+const READS_ALL = /\|\s*(?:tail|tee|cat|xcpretty|xcbeautify)\b[^|;&]*$/
+/** Commands whose own exit code stands for the check's: a failure before them is hidden. */
+const HIDES_EXIT = /\|\s*(tail|head|grep|tee|cat|sed|awk|xcpretty|xcbeautify)\b[^|;&]*(?:$|&&|;)/
+
+/** The check as `sh` runs it (the check itself is `$1`): one that ends in `| tail` and the like keeps the exit code of what it pipes, through bash where sh is dash. */
+export const checkScript = (check: string) =>
+  READS_ALL.test(check.trim()) && !/pipefail|pipestatus|\bgrep\b/i.test(check) ? `if (set -o pipefail) 2>/dev/null; then set -o pipefail; elif command -v bash >/dev/null; then exec bash -o pipefail -c "$1"; fi\n${check}` : check
+
+/** What is wrong with how a check is written, for the report: undefined when its exit code says what it should. */
+export const checkWarning = (check: string, isWindows = false) => {
+  if (/pipefail|pipestatus/i.test(check) || (!isWindows && checkScript(check) !== check)) return undefined
+  const hides = HIDES_EXIT.exec(check)?.[1]
+  return hides ? `the check pipes into \`${hides}\`, whose exit code hides a failure before it: a pass proves little` : undefined
+}
+
+/** Whether a check uses zsh's own `$pipestatus`, which is empty in sh and would make every run pass. */
+const isZshCheck = (check: string) => /\$\{?pipestatus\b/.test(check)
+
 /** Runs the check in `cwd` through the shell, as the person, outside every Head's lockdown. */
 const checkQueues = new Map<string, Promise<void>>()
 
@@ -79,12 +98,14 @@ export async function runCheck($: EngineInterface, check: string, cwd: string, m
     }
     if (options?.signal?.aborted) return { kind: 'unknown', reason: 'the Head was stopped', tail: '' }
     if (previous) await options?.onStart?.()
-    const argv = (await platformOf($)) === 'windows' ? ['cmd', '/d', '/s', '/c', check] : ['/bin/sh', '-c', check]
+    const isWindows = (await platformOf($)) === 'windows'
+    const argv = isWindows ? ['cmd', '/d', '/s', '/c', check] : [isZshCheck(check) ? '/bin/zsh' : '/bin/sh', '-c', checkScript(check), 'check', check]
     const startedAt = await $.clock.now()
     const ran = await $.process.run(argv, { cwd, timeoutMs: Math.min(Math.max(Math.round(minutes * 60_000), 1), CHECK_MAX_MINUTES * 60_000) }).catch((error: unknown) => error as Error)
     const seconds = Math.round(((await $.clock.now()) - startedAt) / 1000)
     if (ran instanceof Error || !ran) return { kind: 'unknown', reason: `it did not finish within ${minutes} min or could not start (${String(ran).slice(0, 120)})`, tail: '' }
-    return outcomeOf(ran, seconds)
+    const outcome = outcomeOf(ran, seconds)
+    return isWindows && outcome.kind === 'passed' ? { ...outcome, isWindows } : outcome
   } finally {
     release()
     if (checkQueues.get(key) === queued) checkQueues.delete(key)
@@ -131,6 +152,8 @@ export const checkLines = (check: string, outcome: CheckOutcome, rounds: readonl
     : outcome.kind === 'failed' ? `✗ FAILED, exit ${outcome.exitCode} (${outcome.seconds}s)`
     : `? UNKNOWN, ${outcome.reason}: run it yourself`
   const lines = [`check: \`${check}\` ${label}${rounds.length > 1 ? ` · ${rounds.length} tries: ${rounds.map(round => (round.kind === 'passed' ? '✓' : round.kind === 'failed' ? '✗' : '?')).join(' ')}` : ''}`]
+  const warning = outcome.kind === 'passed' ? checkWarning(check, outcome.isWindows) : undefined
+  if (warning) lines.push(`⚠ ${warning}`)
   if (edits.length > 0) lines.push(`⚠ the check ran code this Head changed (${edits.join(', ')}): read those changes before trusting the result`)
   return lines
 }
@@ -148,9 +171,16 @@ export const withSummary = (report: string, lines: readonly string[], output?: s
   return `${summary}\n${lines.join('\n')}${rest}${output ? `\n--- check output (last lines) ---\n${output}` : ''}`
 }
 
+/** Whether `output` names `file`: by its path, or by a file name long enough not to be a common word. */
+export const namesFile = (output: string, file: string) => {
+  const name = file.split('/').pop() ?? file
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return output.includes(file) || (name.length > 4 && name.includes('.') && new RegExp(`(^|[^\\w.-])${escaped}(?![\\w-])`, 'm').test(output))
+}
+
 /** The steps `checkHead` takes, wired by the caller to the engine, the run record and the clock. */
 /** What `checkHead` reads of a Head's result. */
-export type Checked = { text: string; isDone: boolean; files?: string[]; ending?: string }
+export type Checked = { text: string; isDone: boolean; files?: string[]; ending?: string; fullText?: string; /** The report of the first round, when fix rounds followed it. */ earlierText?: string }
 
 /** Endings where the work may still be whole: the Head stopped on its own limits, not on a refusal or a failure. */
 const UNFINISHED_BUT_CHECKABLE = new Set(['stalled', 'capped', 'timeout', 'blocked'])
@@ -172,6 +202,12 @@ export type CheckSteps<R extends Checked> = {
   /** Runs the Head: the first time as asked, then with a fix note added to the task, a raised effort and the minutes left. */
   run: (change?: { note: string; effort?: string; minutes: number }) => Promise<R>
   runCheck: () => Promise<CheckOutcome>
+  /** The files this Head is known to have written, relative to `cwd`: an engine's own list may hold what others wrote beside it. */
+  written?: () => Promise<readonly string[]>
+  /** The files among `output` that were given to other Heads in this folder and not to this one. */
+  othersFiles?: (output: string) => Promise<string[]>
+  /** Waits until no other Head is editing this folder; the ms it waited, 0 when none was. */
+  waitForOthers?: () => Promise<number>
   now: () => Promise<number>
   isAborted: () => boolean
   /** Called before each check runs and before each fix round. */
@@ -188,6 +224,7 @@ export type CheckSteps<R extends Checked> = {
  */
 export async function checkHead<R extends Checked>(steps: CheckSteps<R>): Promise<{ result: R; outcome?: CheckOutcome }> {
   const startedAt = await steps.now()
+  let waited = 0
   const edited: string[] = []
   const outside: string[] = []
   const warnings = () => outside.length ? [`⚠ the fix round changed files outside \`files\`: ${outside.join(', ')}`] : []
@@ -196,6 +233,14 @@ export async function checkHead<R extends Checked>(steps: CheckSteps<R>): Promis
   const efforts = [effort ?? DEFAULT_EFFORT]
   let result = await steps.run()
   const reports = [result.text]
+  const texts = [result.fullText ?? '']
+  const relative = (file: string) => relativeTo(steps.cwd, file).replace(/^\.\//, '')
+  const named = (steps.files ?? []).map(relative)
+  // What this Head wrote: its own edits and any file it was given; the rest of the list may be another Head's.
+  const ownFiles = async (files: readonly string[]) => {
+    const written = steps.written ? (await steps.written()).map(relative) : undefined
+    return written ? [...new Set([...written, ...files.map(relative).filter(file => named.includes(file))])] : files.map(relative)
+  }
   const report = () => reports.map((text, index) => index === 0 ? text : `--- fix round ${index} ---\n${text}`).join('\n')
   const effortLines = () => efforts.length > 1 ? [`effort: ${efforts.join(' → ')} (raised after each failed check)`] : []
   for (;;) {
@@ -205,25 +250,44 @@ export async function checkHead<R extends Checked>(steps: CheckSteps<R>): Promis
       return { result: { ...result, files: edited, text: withSummary(report(), [`check: \`${steps.check}\` ${line}`, ...warnings(), ...effortLines()]) }, outcome: tries.at(-1) }
     }
     await steps.onStep?.(`check: ${steps.check}`)
-    const outcome = await steps.runCheck()
+    let outcome = await steps.runCheck()
+    const mine = await ownFiles(edited)
+    if (outcome.kind === 'failed' && steps.othersFiles && !steps.isAborted()) {
+      const isMine = [...named, ...mine].some(file => namesFile((outcome as { tail: string }).tail, file))
+      let theirs = await steps.othersFiles(outcome.tail)
+      // The folder is shared: a failure outside this Head's files may only be a Head beside it, caught mid-edit.
+      if (theirs.length > 0 || !isMine) {
+        const pause = await steps.waitForOthers?.() ?? 0
+        waited += pause
+        if (pause > 0 && !steps.isAborted()) {
+          await steps.onStep?.(`check again: ${steps.check}`)
+          outcome = await steps.runCheck()
+          theirs = outcome.kind === 'failed' ? await steps.othersFiles(outcome.tail) : []
+        }
+      }
+      if (outcome.kind === 'failed' && theirs.length > 0) {
+        const { tail } = outcome
+        if (![...named, ...mine].some(file => namesFile(tail, file))) outcome = { kind: 'unknown', reason: `it fails in files given to another Head (${theirs.slice(0, 4).join(', ')})`, tail }
+      }
+    }
     tries.push(outcome)
-    const minutesLeft = steps.minutes - Math.floor(((await steps.now()) - startedAt) / 60_000)
+    const minutesLeft = steps.minutes - Math.floor(((await steps.now()) - startedAt - waited) / 60_000)
     if (outcome.kind !== 'failed' || result.ending === 'blocked' || tries.length > CHECK_FIX_ROUNDS || minutesLeft < 1 || steps.isAborted()) {
-      const lines = checkLines(steps.check, outcome, tries, outcome.kind === 'unknown' ? [] : checkedEdits(steps.check, edited, steps.cwd))
+      const lines = checkLines(steps.check, outcome, tries, outcome.kind === 'unknown' ? [] : checkedEdits(steps.check, mine, steps.cwd))
       lines.push(...warnings())
       lines.push(...effortLines())
       if (outcome.kind === 'passed' && !result.isDone) lines.push(result.ending === 'blocked' ? '⚠ the Head said it was blocked, but the check passed' : `⚠ ${UNFINISHED_PASS}`)
-      return { result: { ...result, ...(outcome.kind === 'passed' && result.ending === 'blocked' ? { isDone: true } : {}), files: edited, text: withSummary(report(), lines, outcome.kind === 'passed' ? undefined : outcome.tail) }, outcome }
+      return { result: { ...result, ...(outcome.kind === 'passed' && result.ending === 'blocked' ? { isDone: true } : {}), ...(texts.length > 1 && texts[0]!.trim() ? { earlierText: texts[0] } : {}), files: edited, text: withSummary(report(), lines, outcome.kind === 'passed' ? undefined : outcome.tail) }, outcome }
     }
     const nextEffort = raisedEffort(effort)
     if (nextEffort && nextEffort !== (effort ?? DEFAULT_EFFORT)) efforts.push(nextEffort)
     effort = nextEffort
     await steps.onStep?.(`check failed (exit ${outcome.exitCode}): sending it back`)
-    result = await steps.run({ note: fixNote(steps.check, outcome, edited.map(file => relativeTo(steps.cwd, file)), steps.files, steps.task), effort, minutes: minutesLeft })
-    if (steps.files?.length) for (const file of result.files ?? []) {
-      const rel = relativeTo(steps.cwd, file).replace(/^\.\//, '')
-      if (!steps.files.some(named => rel === relativeTo(steps.cwd, named).replace(/^\.\//, '')) && !outside.includes(rel)) outside.push(rel)
+    result = await steps.run({ note: fixNote(steps.check, outcome, mine, steps.files, steps.task), effort, minutes: minutesLeft })
+    if (named.length) for (const file of await ownFiles(result.files ?? [])) {
+      if (!named.includes(file) && !(steps.written && mine.includes(file)) && !outside.includes(file)) outside.push(file)
     }
     reports.push(result.text)
+    texts.push(result.fullText ?? '')
   }
 }

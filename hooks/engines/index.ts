@@ -5,19 +5,20 @@
 import type { EngineInterface } from 'claude-code'
 
 import type { HeadRun } from '../../types'
-import { accountEnv, accountId, accountsOf, cooldownKey, markUsed, pickAccount, pickUsable, readCooldowns, recordCooldown, recordSignedOut, recordUnavailable, rotateAccounts, switchNote } from '../lib/accounts'
+import { accountEnv, accountId, accountsOf, clearDisprovedLimits, cooldownKey, markUsed, pickAccount, pickUsable, readCooldowns, recordCooldown, recordSignedOut, recordUnavailable, refreshLimits, rotateAccounts, switchNote } from '../lib/accounts'
 import type { Account, EngineBound, Picked } from '../lib/accounts'
 import { isHeadEffort } from '../lib/effort'
 import { AGY_MODEL, DEFAULT_ENGINE, ENGINE_LABEL, FALLBACK_ORDER, agyBaseOf, modelAlternates, modelFor, modelOn, usagePoolOf, workbuddyEnv } from '../lib/engines'
 import type { Engine, Routing } from '../lib/engines'
-import { checkHead, checkMinutesOf, checkNote, runCheck, withSummary } from '../lib/check'
-import { RESUMABLE, addTokens, attributeFiles, canonical, editedCount, expectedFiles, formatReport, overlappingHeads, priorEditStats, relativeTo, scopeLines, strings, withEditStats, withEdits, withOtherWrites, withOutsideFiles } from '../lib/format'
-import { DEFAULT_MINUTES, SHELL_MARK, changedFileTimes, diffStat, forgetChangedFiles, gate, hasConsent, keepOwnEdits, notStarted, preflight, realPaths, refreshStatus, reportPaths, setRun, snapshotChangedFiles, stopReason } from '../lib/runtime'
+import { checkHead, checkMinutesOf, checkNote, namesFile, runCheck, withSummary } from '../lib/check'
+import { RESUMABLE, addTokens, attributeFiles, canonical, claimedFiles, editedCount, expectedFiles, formatReport, incompleteLine, overlappingHeads, priorEditStats, relativeTo, scopeLines, strings, withEditStats, withEdits, withOtherWrites, withOutsideFiles, withOwnOverwrites } from '../lib/format'
+import { DEFAULT_MINUTES, SHELL_MARK, changedFileTimes, diffStat, forgetChangedFiles, gate, hasConsent, keepOwnEdits, notStarted, preflight, projectRoot, realPaths, refreshStatus, reportPaths, setRun, snapshotChangedFiles, stopReason } from '../lib/runtime'
 import type { HeadResult, HeadSession } from '../lib/runtime'
 import { homeOf, isWindowsPath } from '../lib/platform'
 import { guardedPaths, ignoreChangedLine, ignoreChanges, snapshotIgnoreFiles } from '../lib/protect'
 import type { Guarded } from '../lib/protect'
-import { homeHeadRefusal, secretDirRefusal, union } from '../lib/safety'
+import { homeHeadRefusal, homeRelative, isSecretPath, secretDirRefusal, union } from '../lib/safety'
+import { schemaPart } from '../lib/schema'
 import { readRuns, updateRuns, updateTick } from '../lib/state'
 import { agyBlockedUntil, agyLivePool, readAgyUsage, runAgyHead } from './agy'
 import { runBuddyHead } from './codebuddy'
@@ -37,8 +38,8 @@ export const turnsOn = (engine: Engine, given: unknown) => Number(given ?? (engi
 const firstTasks = new Map<string, string>()
 
 /** The task with `{name}` and `<your-head-name>` filled in, and a line telling the Head the name Hydra tracks it by. */
-export const withHeadName = (task: string, id: string) =>
-  `Your Head name in this run is "${id}".\n\n${task.replace(/\{name\}|<your-head-name>/g, id)}`
+export const withHeadName = (task: string, id: string, cwd?: string) =>
+  `Your Head name in this run is "${id}".${cwd ? ` Your project folder is ${cwd}: work there, and nowhere the task does not name.` : ''}\n\n${task.replace(/\{name\}|<your-head-name>/g, id)}`
 
 /** An earlier Head's session, as the Head tool's hook resolved it from the Lead's `resume`. */
 const sessionOf = (value: unknown): HeadSession | undefined => {
@@ -48,7 +49,7 @@ const sessionOf = (value: unknown): HeadSession | undefined => {
 
 export async function runHead($: EngineInterface, input: Record<string, unknown>, headModel: string, signal: AbortSignal, id: string, engine: Engine = DEFAULT_ENGINE, routing?: Routing) {
   const task = String(input.task ?? '').trim()
-  const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : await $.session.root()
+  const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : await projectRoot($)
   const requested = typeof input.model === 'string' && input.model ? input.model : headModel
   const model = engine === 'agy' ? (agyBaseOf(requested) ?? agyBaseOf(headModel) ?? AGY_MODEL) : modelFor(engine, requested)
   const maxTurns = turnsOn(engine, input.maxTurns)
@@ -84,12 +85,22 @@ export async function runHead($: EngineInterface, input: Record<string, unknown>
     const checked: Record<string, number> = {}
     const ran = await runHeadInside($, { task, cwd, model, maxTurns, addDirs, writeDirs, shell, minutes, effort, engine, check, checkMinutes, files: strings(input.files), turnsGiven: input.maxTurns, resume, since: resume ? startedAt : undefined }, signal, id, routing, checked)
     const times = await changedFileTimes($, startedAt, dirs)
-    const entry = (await readRuns($)).find(run => run.id === id)
+    const absolute = (file: string) => canonical(file.startsWith('/') || isWindowsPath(file) ? file : `${cwd}/${file}`)
+    // git leaves out an ignored file, and one the Lead committed meanwhile: ask the disk about each file the Lead named.
+    for (const path of expected.map(absolute)) {
+      if (times[path] !== undefined) continue
+      const stat = await $.fs.stat(path).catch(() => undefined)
+      if (stat?.kind === 'file' && stat.mtimeMs >= startedAt) times[path] = stat.mtimeMs
+    }
+    const runs = await readRuns($)
+    const span = { id, cwd, startedAt, endedAt: await $.clock.now() }
+    const entry = runs.find(run => run.id === id)
     const touched = entry?.touched ?? []
     const timeFiles = Object.keys(times)
     const checkFiles = Object.keys(checked)
     const files = ran.files ?? []
-    const absolute = (file: string) => canonical(file.startsWith('/') || isWindowsPath(file) ? file : `${cwd}/${file}`)
+    const says = ran.isDone ? incompleteLine(ran.fullText ?? '') : undefined
+    const claimed = await reportPaths($, claimedFiles(runs, span))
     const paths = await reportPaths($, [cwd, ...writeDirs, ...touched.map(absolute), ...timeFiles.map(absolute), ...checkFiles.map(absolute), ...files.map(absolute)])
     const realCwd = paths.shift() ?? cwd
     const realDirs = paths.splice(0, writeDirs.length)
@@ -98,15 +109,17 @@ export async function runHead($: EngineInterface, input: Record<string, unknown>
     const realChecked = paths.splice(0, checkFiles.length)
     const relativeTimes = Object.fromEntries(realTimes.map((file, index) => [relativeTo(realCwd, file), times[timeFiles[index]!]!]))
     const relativeChecked = Object.fromEntries(realChecked.map((file, index) => [relativeTo(realCwd, file), checked[checkFiles[index]!]!]))
-    const attributed = attributeFiles(realCwd, realTouched, [...realTimes, ...paths], relativeTimes, relativeChecked)
+    const attributed = attributeFiles(realCwd, realTouched, [...realTimes, ...paths], relativeTimes, relativeChecked, expected, claimed)
+    attributed.edits = await landedEdits($, cwd, attributed.edits, before)
     const stats = priorEditStats(cwd, await diffStat($, cwd, attributed.edits), before)
     await setRun($, id, { files: attributed.edits, touched: attributed.edits, stats })
-    const report = withOutsideFiles(ran.text, realCwd, editedCount(ran.text) ? paths : [], realDirs)
-    const result = { ...ran, files: attributed.edits, text: withOtherWrites(withEdits(report, realCwd, attributed.edits, stats), attributed.check, attributed.folder) }
+    const report = withOutsideFiles(ran.text, realCwd, editedCount(ran.text) ? await realWrites($, paths) : [], realDirs)
+    const result = { ...ran, files: attributed.edits, text: withOwnOverwrites(withOtherWrites(withEdits(report, realCwd, attributed.edits, stats), attributed.check, attributed.folder), attributed.edits) }
     // A Head that never got to write says nothing about the files it was given.
-    const beside = expected.length > 0 ? overlappingHeads(await readRuns($), { id, cwd, startedAt, endedAt: await $.clock.now() }) : []
-    const scope = result.isDone || (result.files?.length ?? 0) > 0 ? scopeLines(cwd, expected, result.files ?? [], beside) : []
-    return scope.length > 0 ? { ...result, text: withSummary(result.text, scope) } : result
+    const beside = expected.length > 0 ? overlappingHeads(runs, span) : []
+    const scope = result.isDone || (result.files?.length ?? 0) > 0 ? scopeLines(cwd, expected, result.files ?? [], beside, attributed.shared) : []
+    const lines = [...scope, ...(says ? [says] : [])]
+    return lines.length > 0 ? { ...result, text: withSummary(result.text, lines) } : result
   } catch (error) {
     await setRun($, id, { state: 'failed', endedAt: await $.clock.now().catch(() => Date.now()), activity: String(error) }).catch(() => undefined)
     await refreshStatus($).catch(() => undefined)
@@ -115,6 +128,22 @@ export async function runHead($: EngineInterface, input: Record<string, unknown>
     forgetChangedFiles(id)
     gate.leave()
   }
+}
+
+/** `files` without the ones that are not on disk and never were part of the project: a blocked or mistyped write, or a scratch file since removed. */
+async function landedEdits($: EngineInterface, cwd: string, files: readonly string[], before: Readonly<Record<string, string>>): Promise<string[]> {
+  const pathOf = (file: string) => (file.startsWith('/') || isWindowsPath(file) ? file : `${cwd.replace(/\/$/, '')}/${file}`)
+  const there = await Promise.all(files.map(file => $.fs.exists(pathOf(file)).catch(() => true)))
+  const gone = files.filter((_, index) => !there[index])
+  if (gone.length === 0) return [...files]
+  const deleted = await diffStat($, cwd, gone)
+  return files.filter(file => !gone.includes(file) || deleted[file] !== undefined || before[pathOf(file)] !== undefined)
+}
+
+/** Paths that can have been written: a path whose folder does not exist names a call that was blocked or failed. */
+async function realWrites($: EngineInterface, paths: readonly string[]): Promise<string[]> {
+  const there = await Promise.all(paths.map(path => $.fs.exists(path.slice(0, Math.max(1, path.lastIndexOf('/')))).catch(() => true)))
+  return paths.filter((_, index) => there[index])
 }
 
 /**
@@ -148,7 +177,7 @@ async function runHeadInside(
     await refreshStatus($)
     return notStarted(id, model, cwd, guarded.refusal, engine)
   }
-  const named = withHeadName(task, id)
+  const named = withHeadName(task, id, cwd)
   const spec: HeadSpec = { task: check ? named + checkNote(check) : named, originalTask: task, files: head.files, cwd, model, maxTurns, addDirs, writeDirs, shell, minutes, effort, engine, guarded, resume, since }
   // A resumed Head stays where its session lives; a fresh one may move across accounts and engines.
   const run = async (head: HeadSpec): Promise<HeadResult> => {
@@ -161,7 +190,7 @@ async function runHeadInside(
     const original = firstTasks.get(head.resume.id)
     if (resumed.isDone || !resumed.engineBound || !routing?.fallback || !original || outer.aborted) return resumed
     // The session cannot move off its engine, so the work starts again elsewhere from the first brief and this follow-up.
-    const moved = await runRoutes($, { ...head, resume: undefined, task: `${withHeadName(original, id)}\n\nFollow-up from the Lead, after your earlier session on ${ENGINE_LABEL[head.resume.engine]} stopped ${BOUND_WHY[resumed.engineBound]}:\n${head.task.replace(/^Your Head name in this run is "[^"]*"\.\n\n/, '')}` }, turnsGiven, routing, outer, id)
+    const moved = await runRoutes($, { ...head, resume: undefined, task: `${withHeadName(original, id, cwd)}\n\nFollow-up from the Lead, after your earlier session on ${ENGINE_LABEL[head.resume.engine]} stopped ${BOUND_WHY[resumed.engineBound]}:\n${head.task.replace(/^Your Head name in this run is "[^"]*"\.[^\n]*\n\n/, '')}` }, turnsGiven, routing, outer, id)
     return { ...moved, text: `fallback: resumed ${head.resume.engine} ${head.resume.model} session (${BOUND_TEXT[resumed.engineBound]}) → a fresh run with the first task\n${moved.text}` }
   }
   // Not every engine can stop a delete or a new spelling, so every run ends by comparing each `.hydraignore` with how it started.
@@ -169,6 +198,15 @@ async function runHeadInside(
   const result = check ? await runChecked($, spec, check, checkMinutes, run, outer, id, checked) : await run(spec)
   const changed = ignoreChanges(before, await snapshotIgnoreFiles($, guarded.ignoreFiles))
   return changed.length > 0 ? { ...result, text: withSummary(result.text, [ignoreChangedLine(changed)]) } : result
+}
+
+/** How long a failed check waits for the Heads editing the same folder before its result stands. */
+const WAIT_FOR_OTHERS_MS = 20 * 60_000
+
+/** The Head's folder and its time so far, for the questions about Heads beside it. */
+async function spanOf($: EngineInterface, id: string, cwd: string) {
+  const now = await $.clock.now()
+  return { id, cwd, startedAt: (await readRuns($)).find(run => run.id === id)?.startedAt ?? now, endedAt: now }
 }
 
 /** A Head with an acceptance check (`checkHead` in lib/check.ts), wired to the engine, the run record and the views. */
@@ -227,6 +265,24 @@ async function runChecked(
         const after = await changedFileTimes($, 0, dirs)
         for (const [file, time] of Object.entries(after)) if (before[file] !== time) checked[file] = time
       }
+    },
+    written: async () => (await readRuns($)).find(entry => entry.id === id)?.touched ?? [],
+    othersFiles: async output => {
+      const own = expectedFiles(spec.cwd, spec.files ?? [])
+      const claims = claimedFiles(await readRuns($), await spanOf($, id, spec.cwd)).map(file => relativeTo(spec.cwd, file))
+      return [...new Set(claims)].filter(file => !own.includes(file) && namesFile(output, file))
+    },
+    waitForOthers: async () => {
+      const from = await $.clock.now()
+      for (let shown = false; !outer.aborted && (await $.clock.now()) - from < WAIT_FOR_OTHERS_MS; shown = true) {
+        const beside = overlappingHeads(await readRuns($), await spanOf($, id, spec.cwd))
+        // A Head whose own check runs has stopped editing: waiting for it could make two Heads wait for each other.
+        const editing = (await readRuns($)).filter(run => beside.includes(run.id) && run.state === 'running' && run.check?.state !== 'running')
+        if (editing.length === 0) break
+        if (!shown) await setRun($, id, { activity: `check failed outside its files: waiting for ${editing.map(run => run.id).join(', ')}`.slice(0, 80) })
+        await $.clock.sleep(5_000, { signal: outer }).catch(() => undefined)
+      }
+      return (await $.clock.now()) - from
     },
     now: () => $.clock.now(),
     isAborted: () => outer.aborted,
@@ -331,14 +387,20 @@ async function runRoutes($: EngineInterface, head: HeadSpec, turnsGiven: unknown
   let spent: string | undefined
   const tokensNow = async () => (await readRuns($)).find(run => run.id === id)?.tokens
   let current: HeadSpec = head
-  let result = await runOnAccounts($, current, outer, id)
+  const [realCwd, realHome] = await realPaths($, [head.cwd, await homeOf($)])
+  const isClosedTo = (engine: Engine) => closedProject(engine, realCwd ?? head.cwd, realHome ?? '')
+  const start = async (): Promise<HeadResult> => {
+    const reason = isClosedTo(current.engine)
+    return reason ? { ...notStarted(id, current.model, head.cwd, reason, current.engine, 'unavailable'), failure: reason } : runOnAccounts($, current, outer, id)
+  }
+  let result = await start()
   let ending = ''
   while (!result.isDone && !outer.aborted && result.engineBound && routing?.fallback) {
     for (const file of result.files ?? []) if (!edited.includes(file)) edited.push(file)
     const why = result.engineBound === 'unavailable' ? unavailableWhy(result.failure) : ''
-    if (result.engineBound === 'unavailable') await recordUnavailable($, current.engine, current.model, why || 'no reason given').catch(() => undefined)
+    if (result.engineBound === 'unavailable' && !isClosedTo(current.engine)) await recordUnavailable($, current.engine, current.model, why || 'no reason given').catch(() => undefined)
     trail.push(`${routeText(current)} (${BOUND_TEXT[result.engineBound]}${why ? `: ${why}` : ''})`)
-    const next = tried.size < MAX_ROUTES ? await nextRoute($, head, current, result.engineBound, routing, tried) : undefined
+    const next = tried.size < MAX_ROUTES ? await nextRoute($, head, current, result.engineBound, routing, tried, isClosedTo) : undefined
     if (!next) {
       ending = tried.size < MAX_ROUTES ? 'no other engine or model is free' : `stopped after ${MAX_ROUTES} routes`
       break
@@ -350,7 +412,7 @@ async function runRoutes($: EngineInterface, head: HeadSpec, turnsGiven: unknown
     const minutes = Math.max(1, head.minutes - Math.floor(((await $.clock.now()) - startedAt) / 60_000))
     await setRun($, id, { engine: next.engine, model: next.model, account: undefined, state: 'running', endedAt: undefined, activity: `moved to ${routeText(next)}` })
     current = { ...head, ...next, maxTurns: turnsOn(next.engine, turnsGiven), task: head.task + note, minutes }
-    result = await runOnAccounts($, current, outer, id)
+    result = await start()
   }
   if (spent) await setRun($, id, { tokens: addTokens(spent, await tokensNow()) })
   // The last attempt's report lists its own edits only: the files of the attempts before a move are the Head's too.
@@ -365,14 +427,23 @@ async function runRoutes($: EngineInterface, head: HeadSpec, turnsGiven: unknown
 /** Whether a web research task moved from Antigravity to another engine. */
 export const lostSearch = (asked: Route & { task?: string }, ran: Route) => asked.engine === 'agy' && ran.engine !== 'agy' && /\b(?:web research|web search|research(?:ing)? (?:the )?web|search(?:ing)? (?:the )?web|https?:\/\/\S+)\b/i.test(asked.task ?? '')
 
+/** Why `engine` cannot work in a project that sits inside a credential folder (`~/.gemini/…`): its deny rules close the whole folder. Codex lets the project's own path win. */
+export const closedProject = (engine: Engine, cwd: string, home: string): string | undefined => {
+  const rel = homeRelative(cwd, home)
+  if (engine === 'codex' || rel === undefined || !isSecretPath(rel)) return undefined
+  return `${cwd} is inside a folder that holds sign-ins, which ${ENGINE_LABEL[engine]} Heads cannot read. Codex can work there, or move the project.`
+}
+
 /** Where a Head may go next, nearest first, before any check: `current`'s models in other pools (not for a lost sign-in), then the engines in `first`'s fallback order. */
-export const fallbackRoutes = (first: Engine, current: Route, bound: EngineBound, routing: Routing): Route[] => {
+export const fallbackRoutes = (first: Engine, current: Route, bound: EngineBound, routing: Routing, isReading = false): Route[] => {
   const routes: Route[] = []
   if (bound !== 'signed out') for (const model of modelAlternates(current.engine, current.model)) routes.push({ engine: current.engine, model: modelOn(current.engine, model, routing.headModel, routing.configured) })
   for (const engine of FALLBACK_ORDER[first]) {
     if (engine === current.engine || (routing.pool && !routing.pool.includes(engine))) continue
     routes.push({ engine, model: modelOn(engine, routing.model, routing.headModel, routing.configured) })
   }
+  // Command Code readers with a schema often read until their time is up: any other engine goes first.
+  if (isReading) return [...routes.filter(route => route.engine !== 'commandcode'), ...routes.filter(route => route.engine === 'commandcode')]
   return routes
 }
 
@@ -381,8 +452,9 @@ export const fallbackRoutes = (first: Engine, current: Route, bound: EngineBound
  * other pools first; then each engine in the first engine's fallback order that the auto pool allows, passes its checks, has the
  * person's saved consent and has an account free for that model.
  */
-async function nextRoute($: EngineInterface, head: HeadSpec, current: HeadSpec, bound: EngineBound, routing: Routing, tried: ReadonlySet<string>): Promise<Route | undefined> {
-  const candidates = fallbackRoutes(head.engine, current, bound, routing)
+async function nextRoute($: EngineInterface, head: HeadSpec, current: HeadSpec, bound: EngineBound, routing: Routing, tried: ReadonlySet<string>, isClosedTo: (engine: Engine) => string | undefined): Promise<Route | undefined> {
+  const candidates = fallbackRoutes(head.engine, current, bound, routing, !head.files?.length && schemaPart(head.task) !== '').filter(route => !isClosedTo(route.engine))
+  await refreshLimits($, candidates.map(route => route.engine))
   const now = await $.clock.now()
   const cooldowns = await readCooldowns($)
   // An engine's other models often share the account's exhausted credits: after two of them the Head moves to another engine.
@@ -454,6 +526,7 @@ async function livePoolOf($: EngineInterface, engine: Engine, model: string, acc
 
 /** `pickUsable`, and for Antigravity a look at the account's quota first: a spent bucket is recorded as a cooldown and the next account picked. */
 async function pickWithQuota($: EngineInterface, engine: Engine, model: string, accounts: readonly Account[], tried: readonly string[], pool?: string): Promise<Picked> {
+  if (engine === 'agy') for (const account of accounts) await clearDisprovedLimits($, accountId(account), await readAgyUsage($, account.dir))
   for (let left = accounts.length; ; left--) {
     const picked = await pickUsable($, engine, accounts, tried, pool)
     if (engine !== 'agy' || !picked.account || left <= 0) return picked

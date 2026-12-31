@@ -6,14 +6,11 @@ import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 import type { HeadRun } from '../types'
 
-import {
-  SIGNED_OUT_COOLDOWN_MS, accountsOf, addAccount, cooldownFrom, coolingLines, isModelUnavailable, isQuotaFailure, isSignedOutFailure, readAccountNames, removeAccount,
-  rotateAccounts, signedInOf, timeOf,
-} from './lib/accounts'
+import { SIGNED_OUT_COOLDOWN_MS, accountsOf, addAccount, cooldownFrom, coolingLines, isModelUnavailable, isQuotaFailure, isSignedOutFailure, readAccountNames, removeAccount, rotateAccounts, signedInOf, timeOf, isConnectionLost } from './lib/accounts'
 import { ENGINES, FALLBACK_ORDER, isModelFor, modelAlternates, modelOn, usagePoolOf } from './lib/engines'
 import { addTokens } from './lib/format'
 import { agyBlockedUntil, parseAgyUsage } from './engines/agy'
-import { attemptStart, fallbackRoutes, lostSearch, unavailableWhy, withHeadName } from './engines/index'
+import { attemptStart, closedProject, fallbackRoutes, lostSearch, unavailableWhy, withHeadName } from './engines/index'
 
 const MIN = 60_000
 const NOW = Date.parse('2026-10-23T06:00:00Z')
@@ -303,4 +300,24 @@ test('a web research Head moved off Antigravity is flagged as having lost web se
   expect(lostSearch(argon, { engine: 'agy', model: 'gemini-4-neon' })).toBe(false)
   expect(lostSearch({ ...hydrogen, task: 'Read the code' }, codex)).toBe(false)
   expect(lostSearch({ engine: 'agy', model: 'gemini-4-argon' }, codex)).toBe(false)
+})
+
+test('a reading job with a schema leaves Command Code for last', () => {
+  const routing = { headModel: 'm', configured: 'm', fallback: true }
+  const order = (isReading: boolean) => fallbackRoutes('agy', { engine: 'agy', model: 'gemini-4-hydrogen' }, 'signed out', routing, isReading).map(route => route.engine)
+  expect(order(true).at(-1)).toBe('commandcode')
+  expect([...order(true)].sort()).toEqual([...order(false)].sort())
+})
+
+test('a project inside a sign-in folder is closed to every engine but Codex', () => {
+  expect(closedProject('commandcode', '/home/me/.gemini/skills/repo', '/home/me')).toContain('Codex can work there')
+  expect(closedProject('codex', '/home/me/.gemini/skills/repo', '/home/me')).toBeUndefined()
+  expect(closedProject('commandcode', '/home/me/app', '/home/me')).toBeUndefined()
+})
+
+test('a CLI that names its login command is signed out, and a dropped stream is the engine\'s fault', () => {
+  expect(isSignedOutFailure('Error: Not authenticated. Please run "cmd login" first.')).toBe(true)
+  expect(isSignedOutFailure('the login test failed to run')).toBe(false)
+  expect(isConnectionLost('Reconnecting... 5/5 (stream disconnected before completion: websocket closed by server before response.completed)')).toBe(true)
+  expect(isConnectionLost('Reconnecting... 2/5')).toBe(false)
 })

@@ -41,6 +41,8 @@ export type HeadRun = {
   endedAt?: number
   activity?: string
   steps?: HeadStep[]
+  /** When its last tool call ended: how long a running Head has gone without one. */
+  lastStepAt?: number
   edits?: number
   denials?: number
   cwd?: string

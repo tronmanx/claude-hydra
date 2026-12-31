@@ -4,7 +4,7 @@
  */
 import type { EngineInterface } from 'claude-code'
 
-import { WORKBUDDY_CONFIG, WORKBUDDY_PRODUCT } from './engines'
+import { AGY_TOKEN, AGY_UNIFIED_MARKER, WORKBUDDY_CONFIG, WORKBUDDY_PRODUCT } from './engines'
 import type { Engine } from './engines'
 import { commandOf } from './platform'
 
@@ -13,6 +13,22 @@ export const WORKBUDDY_LOGIN = `CODEBUDDY_CONFIG_DIR=~/${WORKBUDDY_CONFIG} ACC_P
 
 export const WORKBUDDY_NO_PRODUCT = `Install the WorkBuddy app and sign in once; it creates ~/${WORKBUDDY_PRODUCT}.`
 export const WORKBUDDY_SIGNED_OUT = `WorkBuddy Heads are not signed in. Run \`${WORKBUDDY_LOGIN}\` in a terminal, type /login and finish signing in, then try again.`
+
+/**
+ * Whether an Antigravity account has a sign-in: an extra account's own token file, or the person's. A newer agy keeps the
+ * person's sign-in in the system keyring instead, which only agy itself can check: `agy login --status` (1.5.28 and later).
+ * `undefined` when the installed agy has no such command.
+ */
+export async function agySignedIn($: EngineInterface, home: string, dir?: string): Promise<boolean | undefined> {
+  const exists = (path: string) => $.fs.exists(path).catch(() => false)
+  if (dir) return exists(`${dir}/${AGY_TOKEN}`)
+  if ((await exists(`${home}/${AGY_TOKEN}`)) && !(await exists(`${home}/${AGY_UNIFIED_MARKER}`))) return true
+  const agy = await commandOf($, 'agy')
+  const help = await $.process.run([...agy, 'login', '--help'], { timeoutMs: 15_000 }).catch(() => undefined)
+  if (!help || !`${help.stdout}${help.stderr}`.includes('--status')) return undefined
+  // Only the exit code is read: the output names the account.
+  return $.process.run([...agy, 'login', '--status'], { timeoutMs: 15_000 }).then(ran => ran.exitCode === 0, () => undefined)
+}
 
 /** The OpenCode version Hydra was built and smoke-tested against: v1 has other flags and config. */
 export const OPENCODE_MAJOR = 2

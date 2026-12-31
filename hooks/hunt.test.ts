@@ -4,7 +4,7 @@
  */
 import { expect, test } from 'claude-code/testing'
 
-import { DEFAULT_LENS, HUNT_MAX_HEADS, VERDICT_SCHEMA, fixTask, formatHunt, headKey, outsidePathNotes, parseHunt, refuteTask, runHunt, statusOf, verdictOf } from './lib/hunt'
+import { DEFAULT_LENS, HUNT_MAX_HEADS, VERDICT_SCHEMA, fixTask, formatHunt, blockedReason, headKey, outsidePathNotes, parseHunt, refuteLimits, refuteTask, runHunt, statusOf, verdictOf } from './lib/hunt'
 import { untilStopped } from './lib/launch'
 import type { HeadCall, HeadOutcome, HeadRan, HuntPlan, HuntSteps } from './lib/hunt'
 
@@ -63,14 +63,14 @@ test('hunt cwd defaults Heads and root folders are refused before launch', async
 test('paths outside all Head folders produce notes only when they exist', async () => {
   const p = plan({ shared: 'Read /brief/spec.md and /repo/a', heads: [{ name: 'one', task: 'See /assets/icon.png', addDirs: ['/assets'] }] })
   const notes = await outsidePathNotes(p, '/repo', async path => path === '/brief/spec.md' || path === '/repo/a')
-  expect(notes).toEqual(["note: /brief/spec.md is outside every Head's folders; pass it in addDirs to let them read it"])
+  expect(notes).toEqual(["/brief/spec.md is outside every Head's folders"])
 })
 
 test('outside path notes skip globs and punctuation and follow spaces to a real file', async () => {
   const p = plan({ shared: 'Use /** and /repo/*.ts and /v1/me/photo and /e and "/bin/sh" and /Volumes/My Files/x.' })
   const paths = new Set(['/repo/*.ts', '/bin/sh', '/Volumes/My Files/x'])
   expect(await outsidePathNotes(p, '/repo', async path => paths.has(path))).toEqual([
-    "note: /Volumes/My Files/x is outside every Head's folders; pass it in addDirs to let them read it",
+    "/Volumes/My Files/x is outside every Head's folders",
   ])
 })
 
@@ -124,7 +124,7 @@ test('refuters receive the whole result or its report, reading list and proporti
   await runHunt(f.steps)
   const call = f.calls[1]!
   expect(call.maxMinutes).toBe(12)
-  expect(call.maxTurns).toBe(38)
+  expect(call.maxTurns).toBe(40)
   expect(call.addDirs).toEqual(['/home/me/.claude/hydra/hunts/s1/a'])
   expect(call.task).toContain('src/a.ts')
   expect(call.task).toContain('src/b.ts')
@@ -340,7 +340,7 @@ test('blocked data, actual names, file scope and admissions appear in the hunt',
 
 test('system paths do not trigger outside path advice', async () => {
   expect(await outsidePathNotes(plan({ shared: 'Read /tmp, /dev/fd and /etc/hosts, /Users and /private/tmp' }), '/repo', async path => ['/tmp', '/dev/fd', '/etc/hosts', '/Users', '/private/tmp'].includes(path))).toEqual([])
-  expect(await outsidePathNotes(plan({ shared: 'Read /private/tmp/x/spec.md' }), '/repo', async path => path === '/private/tmp/x/spec.md')).toEqual(["note: /private/tmp/x/spec.md is outside every Head's folders; pass it in addDirs to let them read it"])
+  expect(await outsidePathNotes(plan({ shared: 'Read /private/tmp/x/spec.md' }), '/repo', async path => path === '/private/tmp/x/spec.md')).toEqual(["/private/tmp/x/spec.md is outside every Head's folders"])
 })
 
 test('cuts whole lines and counts omitted lines', async () => {
@@ -352,4 +352,40 @@ test('cuts whole lines and counts omitted lines', async () => {
 test('outside path notes leave Hydra report folders to the per-Head addDirs', async () => {
   const p = plan({ heads: [{ name: 'one', task: 'read /Users/me/.claude/hydra/hunts/s/old/a.md' }] })
   expect(await outsidePathNotes(p, '/repo', async () => true)).toEqual([])
+})
+
+test('a refuter that did not finish gives no verdict, whatever it leaned to', async () => {
+  const p = plan({ refute: { lenses: ['correctness'], fix: true } })
+  const f = fake(p, { one: ran({ files: ['a.ts'] }), 'one-r1': ran({ engine: 'reviewer', isDone: false, ending: 'timeout', data: { verdict: 'holds', problems: [], checked: [] } }) })
+  const result = await runHunt(f.steps)
+  expect(result.outcomes[0]!.refute).toMatchObject({ verdict: 'none', by: [] })
+  expect(formatHunt(result)).toContain('refuter did not finish, so it gives no verdict: reviewer (timeout, leaning to holds)')
+})
+
+test('refuter limits grow with the number of files to check', async () => {
+  expect(refuteLimits({ minutes: 1, turns: 5 }, 1)).toEqual({ maxMinutes: 10, maxTurns: 40 })
+  expect(refuteLimits({ minutes: 44, turns: 90 }, 12)).toEqual({ maxMinutes: 29, maxTurns: 116 })
+  expect(refuteLimits({}, 60)).toEqual({ maxMinutes: 30, maxTurns: 150 })
+  expect(refuteTask(plan().heads[0]!, '', ran(), 'correctness', { maxMinutes: 10, maxTurns: 40 })).toContain('two thirds')
+  expect(refuteTask(plan().heads[0]!, '', ran(), 'correctness')).toContain('cites a line a little off is not broken')
+})
+
+test('a blocked Head\'s reason is a sentence, never a bare piece of markdown', async () => {
+  expect(blockedReason('Finished the parser.\nThe SDK is missing.\n**HEAD BLOCKED**')).toBe('The SDK is missing.')
+  expect(blockedReason('Need the key.\n```json\n{"a":1}\n```\nHEAD BLOCKED')).toBe('Need the key.')
+  expect(blockedReason('HEAD BLOCKED: no access to /x')).toBe('no access to /x')
+  expect(formatHunt({ name: 'h', missing: [], outcomes: [outcome({ status: 'blocked', summary: '**\nHEAD BLOCKED **' })] })).not.toContain('BLOCKED: **')
+})
+
+test('a hunt block carries the check reason, the named files, the JSON verdict and the first report', async () => {
+  const text = formatHunt({ name: 'h', missing: [], outcomes: [
+    outcome({ check: 'unknown', checkWhy: 'it did not finish within 10 min', cwd: '/p', namedFiles: ['a.ts', 'b.ts', 'c.ts'], files: ['a.ts'], shared: ['c.ts'], earlier: '## Done\nThe whole job', summary: '## Done\nOne import' }),
+    outcome({ name: 'two', data: { not_read: ['x.ts'], source_url: 'https://example.com' }, jsonRounds: 1 }),
+  ] })
+  expect(text).toContain('check: ? UNKNOWN, it did not finish within 10 min')
+  expect(text).toContain('named files: 2/3 changed\n⚠ named but not changed: b.ts')
+  expect(text).toContain('before its fix rounds it reported:\n#### Done\nThe whole job\nafter them:\n#### Done\nOne import')
+  expect(text).toContain('json: ✓ the reply matches the schema (after 1 more round(s) for the JSON)')
+  expect(text).toContain('⚠ the Head left 1 item(s) in `not_read`')
+  expect(text).toContain('⚠ 1 source(s) are search redirects or bare home pages')
 })

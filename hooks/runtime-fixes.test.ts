@@ -82,3 +82,10 @@ test('shell rules apply to both first and resumed rounds', async () => {
     expect(prompt).not.toContain(SHELL_MARK)
   }
 })
+
+test('the Head list names the engine a Head ended on, its tokens, and how long it has been quiet', () => {
+  const run = { id: 'h', task: 't', model: 'gpt-6.1-terra', engine: 'codex', state: 'running' as const, turns: 3, startedAt: 1000, lastStepAt: 61_000, activity: 'thinking' }
+  expect(listRuns([run], 13 * 60_000 + 1000, () => true)).toContain('codex gpt-6.1-terra · 3 turns · 13:00 · thinking · no tool call for 12 min')
+  expect(listRuns([run], 4 * 60_000, () => true)).not.toContain('no tool call')
+  expect(listRuns([{ ...run, state: 'done', endedAt: 60_000, tokens: '186k in / 1.9k out', costUsd: 0 }], 60_000, () => true)).toContain('done · 186k in / 1.9k out ·')
+})

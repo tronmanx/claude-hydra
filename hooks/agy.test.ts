@@ -5,7 +5,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 
-import { AGY_WATCHDOG, agyHungEnding, agySettings, agyShellLine, agyUntrackedNote, foldAgyRow, newAgyState, writeAgyHome } from './engines/agy'
+import { AGY_WATCHDOG, agyHungEnding, agySettings, agyFilesNote, agyShellLine, agyTempDeny, AGY_TEMP_DIRS, agyUntrackedNote, foldAgyRow, newAgyState, writeAgyHome } from './engines/agy'
 import { AGY_TOKEN } from './lib/engines'
 
 const HOME = '/Users/me'
@@ -40,14 +40,16 @@ const run = (command: string, index = 1, state = 'ACTIVE') => step({
   step_index: index, state, step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: command } },
 })
 
-test('denies the command tool to a Head with no shell, and allows it with one', async () => {
+test('denies the command tool to a Head with no shell, and keeps a shell inside the sandbox', async () => {
   const none = agySettings('/p/app', { addDirs: [], shell: false })
   expect(none.permissions.deny).toContain('command(*)')
   expect(none.permissions.allow).not.toContain('command(*)')
 
   const shell = agySettings('/p/app', { addDirs: [], shell: true })
-  expect(shell.permissions.allow).toContain('command(*)')
   expect(shell.permissions.deny).not.toContain('command(*)')
+  // A command(*) allow, or Auto mode, would also approve a command that leaves the sandbox.
+  expect(shell.permissions.allow).not.toContain('command(*)')
+  expect(shell).toMatchObject({ agentMode: 'accept-edits', toolPermission: 'proceed-in-sandbox' })
 
   // The file a Head runs with carries the same deny.
   const { $, writes } = fake([TOKEN])
@@ -123,9 +125,24 @@ test('tells a Head about the untracked files its search may miss, up to 30', asy
   expect(await agyUntrackedNote(outside, '/p/app')).toBe('')
 })
 
+test('lists the project files for a Head that has no tool to search with', async () => {
+  const { $, runs } = fake([], 'src/a.ts\nsrc/b.ts\n')
+  expect(await agyFilesNote($, '/p/app')).toBe('Files in the project, relative to /p/app:\nsrc/a.ts\nsrc/b.ts')
+  expect(runs[0]).toEqual(['git', '-C', '/p/app', 'ls-files', '--cached', '--others', '--exclude-standard', '--deduplicate'])
+  const many = Array.from({ length: 302 }, (_, i) => `f${i}.ts`).join('\n')
+  expect(await agyFilesNote(fake([], many).$, '/p/app')).toContain('f299.ts\n(and 2 more)')
+  expect(await agyFilesNote(fake([], '').$, '/p/app')).toBe('')
+})
+
 test('a path with a space stays one rule target, unquoted', () => {
   const spaced = '/Volumes/My Files/Projects/iOS/quotexpedia'
   const settings = agySettings(spaced, { addDirs: [], shell: false })
   expect(settings.permissions.allow).toContain(`write_file(${spaced}/)`)
   expect(settings.permissions.deny).toContain(`write_file(${spaced}/.git/)`)
+})
+
+test('a project in a temp folder is not locked out by the folder\'s other name', () => {
+  expect(agyTempDeny(['/private/tmp/work/app'], AGY_TEMP_DIRS)).toEqual(['/var/tmp', '/private/var/tmp'])
+  expect(agyTempDeny(['/tmp/work'], AGY_TEMP_DIRS)).toEqual(['/var/tmp', '/private/var/tmp'])
+  expect(agyTempDeny(['/private/tmpfiles/app'], AGY_TEMP_DIRS)).toEqual(AGY_TEMP_DIRS)
 })

@@ -206,6 +206,23 @@ def test_compare_ignores_snapshot_edits_committed_during_the_run(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_compare_does_not_call_an_edit_the_lead_changed_and_committed_reverted(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    write(root / "tracked.txt", "one")
+    git(root, "init", "-q")
+    git(root, "add", ".")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"{int(OLD)} +0000")
+    git(root, "commit", "-q", "-m", "init")
+    monkeypatch.delenv("GIT_COMMITTER_DATE")
+    write(root / "tracked.txt", "lead edit")
+    saved = snapshot_file(tmp_path / "snapshot.json", snapshot(root))
+    write(root / "tracked.txt", "lead edit, finished")
+    git(root, "add", ".")
+    git(root, "commit", "-q", "-m", "lead edit")
+    assert compare(saved, time.time() - 60, root)["reverted"] == []
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_compare_reports_deleted_uncommitted_new_file_as_deleted_not_reverted(tmp_path):
     root = tmp_path / "repo"
     write(root / "tracked.txt", "one", mtime=OLD)

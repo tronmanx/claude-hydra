@@ -4,7 +4,8 @@
  */
 import type { Schema } from './schema'
 import { schemaProblem } from './schema'
-import { relativeTo } from './format'
+import { incompleteLine, relativeTo } from './format'
+import { leftUnread, weakSources } from './schema'
 
 export const HUNT_MAX_HEADS = 24
 export const HUNT_MAX_LENSES = 3
@@ -20,8 +21,8 @@ export type HeadStatus = 'done' | 'partial' | 'blocked' | 'unfinished' | 'failed
 export type HeadCall = HuntHead & { schema?: Schema; resume?: string }
 /** What a Head was asked to run on, before Hydra moved it. */
 export type HeadAsked = { engine: string; model?: string }
-export type HeadRan = { id?: string; cwd?: string; engine: string; model?: string; isDone: boolean; ending?: string; check?: 'passed' | 'failed' | 'unknown'; files: string[]; summary: string; data?: unknown; dataErrors?: string[]; reportPath?: string; cost?: string; minutes?: number; turns?: number; /** The route trail from the report's `fallback:` line, when Hydra moved the Head. */ fallback?: string; /** The engine and model the Head was asked for, kept when it ended somewhere else. */ asked?: HeadAsked; isResumable: boolean }
-export type HeadOutcome = { name: string; cwd?: string; namedFiles?: string[]; engine: string; model?: string; status: HeadStatus; isCached: boolean; check?: 'passed' | 'failed' | 'unknown'; files: string[]; summary: string; data?: unknown; dataErrors?: string[]; reportPath?: string; cost?: string; /** Why a Head that did not finish still counts as done, e.g. `out of time, check passed`. */ note?: string; /** The files a reading Head changed in its fix round, though it was told not to. */ readingChanged?: string[]; /** The route trail from the report's `fallback:` line, when Hydra moved the Head. */ fallback?: string; /** The engine and model the Head was asked for, kept when it ended somewhere else. */ asked?: HeadAsked; refute?: { verdict: Verdict; by: string[]; problems: Problem[]; fixRounds: number; edited: string[] } }
+export type HeadRan = { id?: string; cwd?: string; engine: string; model?: string; isDone: boolean; ending?: string; check?: 'passed' | 'failed' | 'unknown'; files: string[]; summary: string; /** The report of the first round, when fix rounds followed it. */ earlier?: string; /** Why the check could not judge the work. */ checkWhy?: string; /** Rounds spent on getting usable JSON. */ jsonRounds?: number; /** Named files another Head was given too. */ shared?: string[]; data?: unknown; dataErrors?: string[]; reportPath?: string; cost?: string; minutes?: number; turns?: number; /** The route trail from the report's `fallback:` line, when Hydra moved the Head. */ fallback?: string; /** The engine and model the Head was asked for, kept when it ended somewhere else. */ asked?: HeadAsked; isResumable: boolean }
+export type HeadOutcome = { name: string; cwd?: string; namedFiles?: string[]; engine: string; model?: string; status: HeadStatus; isCached: boolean; check?: 'passed' | 'failed' | 'unknown'; files: string[]; summary: string; earlier?: string; checkWhy?: string; jsonRounds?: number; shared?: string[]; data?: unknown; dataErrors?: string[]; reportPath?: string; cost?: string; /** Why a Head that did not finish still counts as done, e.g. `out of time, check passed`. */ note?: string; /** The files a reading Head changed in its fix round, though it was told not to. */ readingChanged?: string[]; /** The route trail from the report's `fallback:` line, when Hydra moved the Head. */ fallback?: string; /** The engine and model the Head was asked for, kept when it ended somewhere else. */ asked?: HeadAsked; refute?: { verdict: Verdict; by: string[]; problems: Problem[]; fixRounds: number; edited: string[]; /** Refuters that did not finish: what they leaned to counts for nothing. */ unfinished?: string[] } }
 export type HuntResult = { name: string; outcomes: HeadOutcome[]; missing: string[] }
 export type HuntSteps = { plan: HuntPlan; cache: Readonly<Record<string, HeadOutcome>>; runHead: (call: HeadCall) => Promise<HeadRan>; refuterEngine: (author: string, index: number) => string | undefined; save: (key: string, outcome: HeadOutcome) => Promise<void>; isAborted: () => boolean }
 
@@ -108,7 +109,7 @@ export const outsidePathNotes = async (plan: HuntPlan, root: string | undefined,
     if (found.has(path) || /\/\.claude\/hydra\/(hunts|heads)\//.test(normalized) || normalized.split('/').filter(Boolean).length <= 1 || normalized === '/private/tmp' || ['/dev', '/proc', '/sys', '/etc', '/usr', '/bin', '/sbin', '/opt', '/System', '/Library', '/Applications', '/private/var', '/var'].some(dir => normalized === dir || normalized.startsWith(`${dir}/`)) || inside(path) || !(await isThere(path))) continue
     found.add(path)
   }
-  return [...found].map(path => `note: ${path} is outside every Head's folders; pass it in addDirs to let them read it`)
+  return [...found].map(path => `${path} is outside every Head's folders`)
 }
 
 export const headKey = (plan: HuntPlan, head: HuntHead): string => {
@@ -118,7 +119,13 @@ export const headKey = (plan: HuntPlan, head: HuntHead): string => {
   return `${head.name}:${hash.toString(16).padStart(8, '0')}`
 }
 
-export const refuteTask = (head: HuntHead, shared: string, author: Pick<HeadRan, 'summary' | 'files' | 'data' | 'reportPath'>, lens: string): string => {
+/** A refuter's limits, by the size of what it checks: more files to read need more turns and time. */
+export const refuteLimits = (author: Pick<HeadRan, 'minutes' | 'turns'>, files: number) => ({
+  maxMinutes: Math.min(30, Math.max(10, Math.min(15, Math.ceil((author.minutes ?? 0) * 3)), 5 + 2 * files)),
+  maxTurns: Math.min(150, Math.max(40, Math.min(80, Math.ceil((author.turns ?? 0) * 1.5)), 20 + 8 * files)),
+})
+
+export const refuteTask = (head: HuntHead, shared: string, author: Pick<HeadRan, 'summary' | 'files' | 'data' | 'reportPath'>, lens: string, limits?: { maxMinutes: number; maxTurns: number }): string => {
   const result = author.data !== undefined ? JSON.stringify(author.data, null, 1) : author.summary
   const cut = author.data === undefined && /characters cut by Hydra|… cut: read the full report/i.test(result)
   const paths = new Set(author.files)
@@ -134,6 +141,8 @@ export const refuteTask = (head: HuntHead, shared: string, author: Pick<HeadRan,
   `The task it was given:\n${head.task}`,
   paths.size ? `Read these files first; do not re-read whole files you have already read:\n${[...paths].map(file => `- ${file}`).join('\n')}` : 'Do not re-read whole files you have already read.',
   result && (result.length > 40000 || cut) && author.reportPath ? `The full result is in the saved report file ${author.reportPath}; read it there.` : result ? `Its ${author.data !== undefined ? 'result' : 'report'}${cut ? ' (shortened by Hydra; truncation is not a problem to report)' : ''}:\n${result}` : '',
+  limits ? `You have ${limits.maxMinutes} minutes and ${limits.maxTurns} turns. Start with what is most likely wrong, and give your verdict by two thirds of them on what you have checked by then: a run that is cut off counts as no verdict.` : '',
+  'A claim that is right but cites a line a little off is not broken: put the right line in `checked` and leave it out of `problems`.',
   'Answer "broken" only for a concrete problem you can point to (file and line where there is one), "holds" when you checked and found none, and "unsure" when you could not check. Never invent a problem to have one. List what you actually checked.',
   ].filter(Boolean).join('\n\n')
 }
@@ -181,7 +190,7 @@ export const verdictOf = (answers: readonly unknown[]): { verdict: Verdict; prob
 }
 
 const union = (a: string[], b: string[]) => [...new Set([...a, ...b])]
-const outcomeOf = (name: string, ran: HeadRan, hasSchema: boolean): HeadOutcome => { const note = doneNote(ran); return ({ name, engine: ran.engine, ...(ran.model !== undefined ? { model: ran.model } : {}), status: statusOf(ran, hasSchema), isCached: false, ...(ran.check !== undefined ? { check: ran.check } : {}), files: ran.files, summary: ran.summary, ...(ran.data !== undefined ? { data: ran.data } : {}), ...(ran.dataErrors !== undefined ? { dataErrors: ran.dataErrors } : {}), ...(ran.reportPath !== undefined ? { reportPath: ran.reportPath } : {}), ...(ran.cost !== undefined ? { cost: ran.cost } : {}), ...(note !== undefined ? { note } : {}), ...(ran.fallback !== undefined ? { fallback: ran.fallback } : {}), ...(ran.asked !== undefined ? { asked: ran.asked } : {}) }) }
+const outcomeOf = (name: string, ran: HeadRan, hasSchema: boolean): HeadOutcome => { const note = doneNote(ran); return ({ name, engine: ran.engine, ...(ran.model !== undefined ? { model: ran.model } : {}), status: statusOf(ran, hasSchema), isCached: false, ...(ran.check !== undefined ? { check: ran.check } : {}), files: ran.files, summary: ran.summary, ...(ran.earlier ? { earlier: ran.earlier } : {}), ...(ran.checkWhy ? { checkWhy: ran.checkWhy } : {}), ...(ran.jsonRounds ? { jsonRounds: ran.jsonRounds } : {}), ...(ran.shared?.length ? { shared: ran.shared } : {}), ...(ran.data !== undefined ? { data: ran.data } : {}), ...(ran.dataErrors !== undefined ? { dataErrors: ran.dataErrors } : {}), ...(ran.reportPath !== undefined ? { reportPath: ran.reportPath } : {}), ...(ran.cost !== undefined ? { cost: ran.cost } : {}), ...(note !== undefined ? { note } : {}), ...(ran.fallback !== undefined ? { fallback: ran.fallback } : {}), ...(ran.asked !== undefined ? { asked: ran.asked } : {}) }) }
 
 export async function runHunt(steps: HuntSteps): Promise<HuntResult> {
   const { plan } = steps
@@ -196,15 +205,18 @@ export async function runHunt(steps: HuntSteps): Promise<HuntResult> {
       try { ran = await steps.runHead({ ...head, task: plan.shared ? `${plan.shared}\n\n${head.task}` : head.task, ...(plan.schema ? { schema: plan.schema } : {}) }) } catch (error) { return failure(`could not run: ${String(error).slice(0, 300)}`) }
       let outcome: HeadOutcome = { ...outcomeOf(ran.id ?? head.name, ran, plan.schema !== undefined), namedFiles: head.files, cwd: ran.cwd ?? head.cwd }
       const review = async (author: HeadRan, suffix: string) => {
+        const limits = refuteLimits(ran, union(ran.files, author.files).length)
         const answers = await Promise.all((plan.refute?.lenses ?? []).map(async (lens, index) => {
           const engine = steps.refuterEngine(ran.engine, index)
           if (engine === undefined) return undefined
           const reportDir = author.reportPath?.slice(0, author.reportPath.lastIndexOf('/'))
           const addDirs = union(head.addDirs ?? [], reportDir ? [reportDir] : [])
-          try { const result = await steps.runHead({ name: `${head.name}-r${index + 1}${suffix}`, task: refuteTask(head, plan.shared, author, lens), engine, effort: 'medium', schema: VERDICT_SCHEMA, ...(head.cwd ? { cwd: head.cwd } : {}), ...(addDirs.length ? { addDirs } : {}), ...(author.minutes !== undefined ? { maxMinutes: Math.min(15, Math.max(5, Math.ceil(author.minutes * 3))) } : {}), ...(author.turns !== undefined ? { maxTurns: Math.min(80, Math.max(30, Math.ceil(author.turns * 1.5))) } : {}) }); return { engine, result } } catch { return undefined }
+          try { const result = await steps.runHead({ name: `${head.name}-r${index + 1}${suffix}`, task: refuteTask(head, plan.shared, author, lens, limits), engine, effort: 'medium', schema: VERDICT_SCHEMA, ...(head.cwd ? { cwd: head.cwd } : {}), ...(addDirs.length ? { addDirs } : {}), ...limits }); return { engine, result } } catch { return undefined }
         }))
         const present = answers.filter((answer): answer is { engine: string; result: HeadRan } => answer !== undefined)
-        return { ...verdictOf(present.map(answer => answer.result.data)), by: present.filter(answer => usable(answer.result.data)).map(answer => answer.engine), edited: [...new Set(present.flatMap(answer => answer.result.files))] }
+        const finished = present.filter(answer => answer.result.isDone)
+        const unfinished = present.filter(answer => !answer.result.isDone).map(({ engine, result }) => `${engine} (${result.ending ?? 'failed'}${usable(result.data) ? `, leaning to ${String(result.data.verdict)}` : ''}${result.reportPath ? `; ${result.reportPath}` : ''})`)
+        return { ...verdictOf(finished.map(answer => answer.result.data)), ...(unfinished.length ? { unfinished } : {}), by: finished.filter(answer => usable(answer.result.data)).map(answer => answer.engine), edited: [...new Set(present.flatMap(answer => answer.result.files))] }
       }
       if (plan.refute && outcome.status === 'done' && !steps.isAborted()) {
         const isReading = !head.files?.length
@@ -221,6 +233,7 @@ export async function runHunt(steps: HuntSteps): Promise<HuntResult> {
             // The fix continues the author's session, so the route that moved it is the author's too.
             if (ran.fallback !== undefined) updated.fallback = ran.fallback
             if (ran.asked !== undefined) updated.asked = ran.asked
+            if (!updated.earlier && ran.summary && ran.data === undefined) updated.earlier = ran.earlier ?? ran.summary
             if (isReading && fixed.files.length) updated.readingChanged = fixed.files
             updated.files = union(ran.files, fixed.files)
             if (ran.cost !== undefined && fixed.cost !== undefined) updated.cost = `${ran.cost} + ${fixed.cost}`
@@ -245,6 +258,21 @@ const askedOf = (fallback: string) => {
   return engine ? { engine, model: model.join(' ') || undefined } : undefined
 }
 
+const withoutFences = (text: string) => text.replace(/^[ \t]*```[\s\S]*?^[ \t]*```[ \t]*$/gm, '')
+/** Whether a line says something once its markdown is gone. */
+const saysSomething = (line: string) => /[A-Za-z]{2}/.test(line.replace(/[*_`#>~|-]/g, ''))
+
+/** Why a blocked Head stopped, in its own words: what follows its mark, else the last thing it said before it. */
+export const blockedReason = (summary: string): string | undefined => {
+  const parts = withoutFences(summary).split('\n').map(line => line.trim()).filter(Boolean)
+  const index = parts.findIndex(line => /HEAD BLOCKED/i.test(line))
+  const candidates = index < 0 ? parts : [parts[index]!.replace(/^.*?HEAD BLOCKED\s*:?\s*/i, ''), ...parts.slice(0, index).reverse()]
+  return candidates.find(saysSomething)
+}
+
+/** A Head's own headings, two levels down: at Hydra's level they would read as more Heads. */
+const demoted = (text: string) => text.replace(/^(#{1,6})(?=\s)/gm, marks => '#'.repeat(Math.min(6, marks.length + 2)))
+
 export const formatHunt = (result: HuntResult, limit = 14000): string => {
   const done = result.outcomes.filter(outcome => outcome.status === 'done').length
   const partial = result.outcomes.filter(outcome => outcome.status === 'partial').length
@@ -256,22 +284,22 @@ export const formatHunt = (result: HuntResult, limit = 14000): string => {
     const refute = outcome.refute
     const lines = [`## ${outcome.name} · ${outcome.engine || 'no engine'} · ${outcome.status}${outcome.status === 'blocked' && outcome.check === 'passed' ? ' (check passed)' : outcome.note ? ` (${outcome.note})` : outcome.check ? ` · check ${outcome.check}` : ''}${outcome.isCached ? ' (cached)' : ''}${refute ? ` · refute: ${refute.verdict}${refute.by.length ? ` by ${refute.by.join(', ')}` : ''}${refute.fixRounds ? ' after a fix' : ''}` : ''}${outcome.cost ? ` · ${outcome.cost}` : ''}`]
     if (outcome.status === 'blocked') {
-      const parts = outcome.summary.split('\n').map(line => line.trim()).filter(Boolean)
-      const index = parts.findIndex(line => /HEAD BLOCKED/i.test(line))
-      const reason = index >= 0 ? parts[index]!.replace(/^.*?HEAD BLOCKED\s*:?\s*/i, '') || parts[index - 1] : parts[0]
+      const reason = blockedReason(outcome.summary)
       if (reason) lines.push(`BLOCKED: ${reason}`)
     }
     if (outcome.status === 'done') {
-      let section = false
-      for (const line of outcome.summary.split('\n')) {
-        if (/^\s*#{1,6}\s+/.test(line) || /^\s*(?:notes|unverified)\s*(?::|$)/i.test(line)) section = /^\s*(?:#{1,6}\s*)?(?:notes|unverified)\b/i.test(line)
-        if (section && /\b(not (yet )?(met|done|implemented|complete)|incomplete|remain(s)? incomplete|could not (finish|complete))\b/i.test(line)) { lines.push(`⚠ the Head says: ${line.trim()}`); break }
-      }
+      const says = incompleteLine(outcome.summary)
+      if (says) lines.push(says)
     }
     if (outcome.status === 'blocked' && outcome.check === 'passed') {
-      const before = outcome.summary.split(/HEAD BLOCKED/i)[0]!.trim().split('\n').filter(Boolean).slice(-3).join('\n')
-      if (before) lines.push(`decision: ${before.slice(-600)}`)
+      const before = withoutFences(outcome.summary.split(/HEAD BLOCKED/i)[0]!).split('\n').filter(saysSomething).slice(-3).join('\n')
+      if (before) lines.push(`decision: ${before.length > 600 ? `… ${before.slice(-600).replace(/^\S*\s+/, '')}` : before}`)
     }
+    if (outcome.check === 'unknown' && outcome.checkWhy) lines.push(`check: ? UNKNOWN, ${outcome.checkWhy}`)
+    const unread = leftUnread(outcome.data)
+    if (unread) lines.push(`⚠ ${unread}`)
+    const weak = weakSources(outcome.data)
+    if (weak) lines.push(`⚠ ${weak}`)
     if (outcome.readingChanged?.length) lines.push(`⚠ a reading Head changed files in its fix round: ${outcome.readingChanged.join(', ')}`)
     if (outcome.fallback) {
       const asked = outcome.asked ?? askedOf(outcome.fallback)
@@ -282,14 +310,20 @@ export const formatHunt = (result: HuntResult, limit = 14000): string => {
     if (outcome.namedFiles?.length) {
       const cwd = outcome.cwd ?? ''
       const named = outcome.namedFiles.map(file => relativeTo(cwd, file))
-      const extra = [...new Set(outcome.files.map(file => relativeTo(cwd, file)))].filter(file => !named.includes(file))
+      const changed = new Set(outcome.files.map(file => relativeTo(cwd, file)))
+      const missed = named.filter(file => !changed.has(file) && !outcome.shared?.includes(file))
+      if (outcome.status !== 'failed' || changed.size > 0) lines.push(`named files: ${named.length - missed.length}/${named.length} changed${missed.length ? `\n⚠ named but not changed: ${missed.join(', ')}` : ''}`)
+      const extra = [...changed].filter(file => !named.includes(file))
       if (extra.length) lines.push(`⚠ beyond its files (${extra.length}): ${extra.join(', ')}`)
     }
+    if (refute?.unfinished?.length) lines.push(`refuter did not finish, so it gives no verdict: ${refute.unfinished.join(', ')}`)
     if (refute?.edited.length) lines.push(`⚠ a refuter changed files though told not to: ${refute.edited.join(', ')}`)
     if (refute?.problems.length) lines.push('open problems:', ...refute.problems.map(p => `- [${p.severity}] ${p.file ? `${p.file}${p.line ? `:${p.line}` : ''}: ` : ''}${p.problem}`))
+    if (outcome.earlier) lines.push(`before its fix rounds it reported:\n${demoted(outcome.earlier)}`, 'after them:')
+    if (outcome.data !== undefined || outcome.dataErrors?.length) lines.push(`json: ${outcome.data !== undefined ? '✓ the reply matches the schema' : '✗ no usable result'}${outcome.jsonRounds ? ` (after ${outcome.jsonRounds} more round(s) for the JSON)` : ''}`)
     if (outcome.data !== undefined) lines.push(`${outcome.status === 'blocked' ? 'data (from a blocked Head, not a result)' : 'data'}: ${JSON.stringify(outcome.data)}`)
-    else if (outcome.dataErrors?.length) lines.push(`no usable JSON: ${outcome.dataErrors.slice(0, 3).join('; ')}`, outcome.summary)
-    else if (outcome.summary) lines.push(outcome.summary)
+    else if (outcome.dataErrors?.length) lines.push(`no usable JSON: ${outcome.dataErrors.slice(0, 3).join('; ')}`, demoted(outcome.summary))
+    else if (outcome.summary) lines.push(demoted(outcome.summary))
     if (outcome.reportPath) lines.push(`full report: ${outcome.reportPath}`)
     const block = lines.join('\n')
     if (block.length <= share) return block

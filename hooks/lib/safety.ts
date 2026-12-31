@@ -52,7 +52,7 @@ export const holdsSecret = (rel: string) => SECRET_PATHS.some(secret => secret.s
  */
 const HYDRA_READ_PATHS = ['.claude/hydra/hunts', '.claude/hydra/heads', '.claude/plugins/cache']
 
-const isHydraReadPath = (rel: string) => HYDRA_READ_PATHS.some(path => rel === path || rel.startsWith(`${path}/`))
+export const isHydraReadPath = (rel: string) => HYDRA_READ_PATHS.some(path => rel === path || rel.startsWith(`${path}/`))
 
 /** `path` relative to `home`, or undefined when it is not inside it. */
 export const homeRelative = (path: string, home: string) => {
@@ -82,7 +82,7 @@ export const secretDirRefusal = (dirs: readonly string[], home: string, what: st
 export const HOME_READ_DIRS = [
   '.gitconfig', '.config/git', '.gitignore_global',
   '.nvm', '.volta', '.fnm', '.bun', '.deno', '.local/share/pnpm', 'Library/pnpm', '.npm/_npx',
-  '.cargo/bin', '.cargo/registry', '.rustup', '.pyenv', '.rbenv', '.asdf', '.local/share/mise', '.local/bin', '.local/lib', 'Library/Python', '.gem',
+  '.cargo/bin', '.cargo/registry', '.rustup', '.pyenv', '.rbenv', '.asdf', '.local/share/mise', '.local/bin', '.local/lib', '.local/share/uv/python', 'Library/Python', '.gem',
   '.gradle/caches', '.gradle/wrapper', '.m2/repository', '.sdkman', '.jenv', 'go/pkg', '.konan', '.pub-cache', '.dotnet', '.swiftpm',
   'Library/Android/sdk', 'Library/Java', 'Library/Developer/Toolchains', 'flutter', 'development/flutter', 'miniconda3', 'anaconda3', '.conda',
 ]
@@ -111,14 +111,16 @@ export async function homeReadDirs($: EngineInterface, home: string): Promise<st
   return wanted.filter((_, index) => found[index])
 }
 
+const ELSEWHERE = 'Pass the project folder in `cwd`, or open Claude Code there.'
+
 /**
  * A project folder a Head must not run in: `/`, the home folder, or a folder above it. Rules that keep a Head inside its
  * project mean nothing there (Codex cannot close the home folder, Command Code has no folder above to deny).
  */
 export const homeHeadRefusal = (cwd: string, home: string) => {
   const dir = trimSlash(cwd)
-  if (dir === '/' || /^[A-Za-z]:\/?$/.test(dir)) return `${cwd} is the root of the disk. Open Claude Code in a project folder and run the Head there.`
-  if (home && isWithin(trimSlash(home), dir)) return `${cwd} is your home folder${trimSlash(home) === dir ? '' : ' or holds it'}. Open Claude Code in a project folder and run the Head there.`
+  if (dir === '/' || /^[A-Za-z]:\/?$/.test(dir)) return `${cwd} is the root of the disk. ${ELSEWHERE}`
+  if (home && isWithin(trimSlash(home), dir)) return `${cwd} is your home folder${trimSlash(home) === dir ? '' : ' or holds it'}. ${ELSEWHERE}`
   return undefined
 }
 
